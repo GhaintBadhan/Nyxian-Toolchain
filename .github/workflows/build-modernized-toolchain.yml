@@ -84,6 +84,12 @@ jobs:
           git -C automation -c "http.$GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $auth" \
             fetch --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" '+refs/heads/main:refs/remotes/origin/main'
           git -C automation merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          # Fail closed if the compiler or staging profile changes under a
+          # workflow-only checkpoint compatibility identity.
+          git -C automation diff --quiet "$CHECKPOINT_COMPAT_COMMIT" "$GITHUB_SHA" -- Toolchain/Modernization/ || {
+            echo "::error::Compiler profile changed; review checkpoint compatibility before building."
+            exit 1
+          }
           git -C automation show "$GITHUB_SHA:Toolchain/Modernization/prepare-6.4.2.py" > prepare-profile.py
           git -C automation show "$GITHUB_SHA:Toolchain/Modernization/fix-device-staging.py" > fix-device-staging.py
           python3 -m py_compile fix-device-staging.py
@@ -212,7 +218,12 @@ jobs:
           set -euo pipefail
           export NINJA_STATUS='[%f/%t %p elapsed=%e s] '
           (
-            while sleep 60; do
+            trap 'if [[ -n "${sleeper:-}" ]]; then kill "$sleeper" 2>/dev/null || true; fi; exit 0' TERM INT
+            while true; do
+              sleep 60 &
+              sleeper=$!
+              wait "$sleeper" || exit 0
+              sleeper=
               echo "Compiler heartbeat $(date -u +%FT%TZ)"
               df -h "$RUNNER_TEMP"
               ps -axo pid,etime,%cpu,%mem,comm -r | awk 'NR <= 8'
@@ -284,7 +295,7 @@ jobs:
           root=Frameworks/CoreCompiler/CoreCompilerSupportLibs/LLVM.xcframework
           archive="$(find "$root" -type f -name llvm.a)"
           test -f "$archive"
-          # Confirm the packaged archive matches the intended device platform.
+          # Verify archive architecture; executable/dylib platforms are checked during device staging.
           xcrun lipo -verify_arch arm64 "$archive"
           xcrun nm -gUj "$archive" > "$RUNNER_TEMP/compiler-defined-symbols.txt"
           for symbol in cmark_iter_free cmark_iter_get_node cmark_iter_new cmark_iter_next cmark_node_free cmark_node_get_attributes cmark_node_get_fence_info cmark_node_get_heading_level cmark_node_get_list_type cmark_node_get_literal cmark_node_get_title cmark_node_get_type cmark_node_get_url cmark_parse_document; do
