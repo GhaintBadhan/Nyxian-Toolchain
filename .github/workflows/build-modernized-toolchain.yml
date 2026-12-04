@@ -1,4 +1,4 @@
-name: V7.2 public runner coordinated compiler build
+name: V7.2 R2 public runner coordinated compiler build
 
 on:
   workflow_dispatch:
@@ -81,6 +81,8 @@ jobs:
             fetch --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" '+refs/heads/main:refs/remotes/origin/main'
           git -C automation merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
           git -C automation show "$GITHUB_SHA:Toolchain/Modernization/prepare-6.4.2.py" > prepare-profile.py
+          git -C automation show "$GITHUB_SHA:Toolchain/Modernization/fix-device-staging.py" > fix-device-staging.py
+          python3 -m py_compile fix-device-staging.py
           unset auth GH_TOKEN
           cd "$GITHUB_WORKSPACE"
           git init --object-format=sha1
@@ -155,7 +157,13 @@ jobs:
         run: |
           set -euo pipefail
           test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
-          bash .github/scripts/checkpoint-release.sh restore
+          # Only the verified R1 checkpoint may use the original automation
+          # commit identity. Keep every other environment/hash/path check intact.
+          if [[ "$CHECKPOINT_TAG" == checkpoint-v72-47354970316-1 ]]; then
+            GITHUB_SHA=fe307072ac50b00b89d816d7c43e985391490319 bash .github/scripts/checkpoint-release.sh restore
+          else
+            bash .github/scripts/checkpoint-release.sh restore
+          fi
           python3 - "$RUNNER_TEMP/prepare-profile.py" <<'PY'
           import importlib.util, pathlib, sys
           spec = importlib.util.spec_from_file_location("profile", sys.argv[1])
@@ -179,6 +187,13 @@ jobs:
           spec.loader.exec_module(driver)
           driver.install(pathlib.Path("LLVM-On-iOS").resolve())
           PY
+
+      - name: Apply R2 native device staging correction
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/fix-device-staging.py" LLVM-On-iOS .github/scripts/checkpoint-driver.py
+          python3 .github/scripts/checkpoint-driver.py test
 
       - name: Build compiler dependencies (bounded action slice)
         id: compiler
@@ -214,7 +229,7 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/compiler-build.log"
 
       - name: Save intermediate compiler checkpoint
-        if: ${{ steps.compiler.outputs.result == 'checkpoint' }}
+        if: ${{ steps.compiler.outputs.result == 'checkpoint' || steps.compiler.outputs.result == 'postbuild-failed' }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
@@ -224,7 +239,15 @@ jobs:
           test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
           bash .github/scripts/checkpoint-release.sh save
 
+      - name: Report preserved post-build failure
+        if: ${{ steps.compiler.outputs.result == 'postbuild-failed' }}
+        shell: bash
+        run: |
+          echo "::error::Compiler actions completed but device staging or packaging failed. Resume using the new private checkpoint."
+          exit 1
+
       - name: Stage completed compiler libraries
+        id: stage
         if: ${{ steps.compiler.outputs.result == 'complete' }}
         shell: bash
         run: |
@@ -238,6 +261,7 @@ jobs:
           test -f LLVM-On-iOS/SwiftToolchain.zip
 
       - name: Verify required cmark definitions in packaged compiler
+        id: symbols
         if: ${{ steps.compiler.outputs.result == 'complete' }}
         shell: bash
         run: |
@@ -266,6 +290,7 @@ jobs:
           {
             printf 'nyxian_commit=%s\n' "$GITHUB_SHA"
             printf 'run_id=%s\n' "$GITHUB_RUN_ID"
+            printf 'device_staging_sha256=%s\n' "$(shasum -a 256 "$RUNNER_TEMP/fix-device-staging.py" | awk '{print $1}')"
             for dir in LLVM-On-iOS/*; do
               if [[ -d "$dir" && -e "$dir/.git" ]]; then
                 printf '%s=%s\n' "$dir" "$(git -C "$dir" rev-parse HEAD)"
@@ -307,6 +332,18 @@ jobs:
             | LC_ALL=C sort > "$backup/remote-assets.tsv"
           cmp "$backup/expected-assets.tsv" "$backup/remote-assets.tsv"
           printf 'Compiler backup: **%s** (asset sizes verified)\n' "$tag" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preserve completed workspace after staging or symbol verification failure
+        if: ${{ failure() && steps.compiler.outputs.result == 'complete' && (steps.stage.outcome == 'failure' || steps.symbols.outcome == 'failure') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
+          RUNNER_IMAGE: xcode-27
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
+          printf '{"reason":"final-staging-or-symbol-verification-failure"}\n' > "$RUNNER_TEMP/checkpoint-status.json"
+          bash .github/scripts/checkpoint-release.sh save
 
       - name: Record successful source preparation
         if: ${{ inputs.mode == 'preflight' }}
