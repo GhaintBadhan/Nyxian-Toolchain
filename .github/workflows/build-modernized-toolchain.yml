@@ -1,4 +1,4 @@
-name: V7.2 R2 public runner coordinated compiler build
+name: V7.2 R2 — Native compiler build
 
 on:
   workflow_dispatch:
@@ -32,6 +32,10 @@ jobs:
     timeout-minutes: 360
     env:
       BACKUP_REPOSITORY: GhaintBadhan/Nyxian-Extended
+      # Only workflow/logging changes are compatible with this R2 identity.
+      # Bump on any compiler, staging or checkpoint-format change.
+      CHECKPOINT_COMPAT_COMMIT: a21a6045b84bde5feccc5012eef71255d9755142
+      RUNNER_IMAGE: xcode-27
     steps:
       - name: Validate public runner and exact build environment
         shell: bash
@@ -108,6 +112,9 @@ jobs:
           s = s.replace('$GITHUB_REPOSITORY', '$BACKUP_REPOSITORY')
           assert s.count('--target "$GITHUB_SHA"') == 1
           s = s.replace('--target "$GITHUB_SHA"', '--target main')
+          old = "### CHECKPOINT ONLY — compiler not yet complete"
+          assert s.count(old) == 1
+          s = s.replace(old, "### Reusable compiler workspace saved")
           p.write_text(s)
           PY
           bash -n .github/scripts/checkpoint-release.sh
@@ -153,7 +160,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
           CHECKPOINT_TAG: ${{ inputs.checkpoint_tag }}
-          RUNNER_IMAGE: xcode-27
         run: |
           set -euo pipefail
           test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
@@ -162,7 +168,7 @@ jobs:
           if [[ "$CHECKPOINT_TAG" == checkpoint-v72-47354970316-1 ]]; then
             GITHUB_SHA=fe307072ac50b00b89d816d7c43e985391490319 bash .github/scripts/checkpoint-release.sh restore
           else
-            bash .github/scripts/checkpoint-release.sh restore
+            GITHUB_SHA="$CHECKPOINT_COMPAT_COMMIT" bash .github/scripts/checkpoint-release.sh restore
           fi
           python3 - "$RUNNER_TEMP/prepare-profile.py" <<'PY'
           import importlib.util, pathlib, sys
@@ -207,14 +213,17 @@ jobs:
           export NINJA_STATUS='[%f/%t %p elapsed=%e s] '
           (
             while sleep 60; do
-              echo "::notice::Compiler heartbeat $(date -u +%FT%TZ)"
+              echo "Compiler heartbeat $(date -u +%FT%TZ)"
               df -h "$RUNNER_TEMP"
-              ps -axo pid,etime,%cpu,%mem,comm -r | head -n 12 || true
-              tail -n 3 "$RUNNER_TEMP/compiler-build.log" 2>/dev/null | cut -c1-250 || true
+              ps -axo pid,etime,%cpu,%mem,comm -r | awk 'NR <= 8'
             done
           ) &
           heartbeat=$!
-          trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
+          cleanup_heartbeat() {
+            kill "$heartbeat" 2>/dev/null || true
+            wait "$heartbeat" 2>/dev/null || true
+          }
+          trap cleanup_heartbeat EXIT
           # Account for checkout, preparation, and checkpoint download before
           # starting the slice. Reserve at least two hours for saving outputs.
           elapsed=$(( ($(date +%s) - NYXIAN_JOB_START + 59) / 60 ))
@@ -228,16 +237,24 @@ jobs:
             --minutes "$budget" --max-actions "$MAX_ACTIONS" \
             2>&1 | tee "$RUNNER_TEMP/compiler-build.log"
 
-      - name: Save intermediate compiler checkpoint
-        if: ${{ steps.compiler.outputs.result == 'checkpoint' || steps.compiler.outputs.result == 'postbuild-failed' }}
+      - name: Save reusable compiler workspace
+        id: workspace
+        if: ${{ steps.compiler.outputs.result == 'checkpoint' || steps.compiler.outputs.result == 'postbuild-failed' || steps.compiler.outputs.result == 'complete' }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
-          RUNNER_IMAGE: xcode-27
+          COMPILER_RESULT: ${{ steps.compiler.outputs.result }}
         run: |
           set -euo pipefail
           test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
-          bash .github/scripts/checkpoint-release.sh save
+          if [[ "$COMPILER_RESULT" == complete ]]; then
+            printf '{"reason":"compiler-workspace-complete"}\n' > "$RUNNER_TEMP/checkpoint-status.json"
+          fi
+          GITHUB_SHA="$CHECKPOINT_COMPAT_COMMIT" bash .github/scripts/checkpoint-release.sh save
+          # Only remove local archive parts after the server size check passed.
+          # The build tree and verified private draft release remain intact.
+          rm -f "$RUNNER_TEMP/nyxian-checkpoint"/workspace.tar.gz.part-*
+          printf 'Workspace checkpoint: **checkpoint-v72-%s-%s**\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report preserved post-build failure
         if: ${{ steps.compiler.outputs.result == 'postbuild-failed' }}
@@ -247,7 +264,6 @@ jobs:
           exit 1
 
       - name: Stage completed compiler libraries
-        id: stage
         if: ${{ steps.compiler.outputs.result == 'complete' }}
         shell: bash
         run: |
@@ -261,7 +277,6 @@ jobs:
           test -f LLVM-On-iOS/SwiftToolchain.zip
 
       - name: Verify required cmark definitions in packaged compiler
-        id: symbols
         if: ${{ steps.compiler.outputs.result == 'complete' }}
         shell: bash
         run: |
@@ -269,6 +284,7 @@ jobs:
           root=Frameworks/CoreCompiler/CoreCompilerSupportLibs/LLVM.xcframework
           archive="$(find "$root" -type f -name llvm.a)"
           test -f "$archive"
+          # Confirm the packaged archive matches the intended device platform.
           xcrun lipo -verify_arch arm64 "$archive"
           xcrun nm -gUj "$archive" > "$RUNNER_TEMP/compiler-defined-symbols.txt"
           for symbol in cmark_iter_free cmark_iter_get_node cmark_iter_new cmark_iter_next cmark_node_free cmark_node_get_attributes cmark_node_get_fence_info cmark_node_get_heading_level cmark_node_get_list_type cmark_node_get_literal cmark_node_get_title cmark_node_get_type cmark_node_get_url cmark_parse_document; do
@@ -288,7 +304,8 @@ jobs:
           mkdir -p "$backup"
           cp "$RUNNER_TEMP/toolchain-compatibility.txt" "$backup/compatibility.txt"
           {
-            printf 'nyxian_commit=%s\n' "$GITHUB_SHA"
+            printf 'automation_commit=%s\n' "$GITHUB_SHA"
+            printf 'checkpoint_compat_commit=%s\n' "$CHECKPOINT_COMPAT_COMMIT"
             printf 'run_id=%s\n' "$GITHUB_RUN_ID"
             printf 'device_staging_sha256=%s\n' "$(shasum -a 256 "$RUNNER_TEMP/fix-device-staging.py" | awk '{print $1}')"
             for dir in LLVM-On-iOS/*; do
@@ -332,18 +349,46 @@ jobs:
             | LC_ALL=C sort > "$backup/remote-assets.tsv"
           cmp "$backup/expected-assets.tsv" "$backup/remote-assets.tsv"
           printf 'Compiler backup: **%s** (asset sizes verified)\n' "$tag" >> "$GITHUB_STEP_SUMMARY"
+          rm -f "$backup"/toolchain.tar.gz.part-*
 
-      - name: Preserve completed workspace after staging or symbol verification failure
-        if: ${{ failure() && steps.compiler.outputs.result == 'complete' && (steps.stage.outcome == 'failure' || steps.symbols.outcome == 'failure') }}
+      - name: Summarize compiler diagnostics
+        if: ${{ always() && inputs.mode == 'build' }}
         shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
-          RUNNER_IMAGE: xcode-27
         run: |
           set -euo pipefail
-          test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
-          printf '{"reason":"final-staging-or-symbol-verification-failure"}\n' > "$RUNNER_TEMP/checkpoint-status.json"
-          bash .github/scripts/checkpoint-release.sh save
+          python3 - "$RUNNER_TEMP/compiler-build.log" <<'PY'
+          import collections
+          import os
+          import pathlib
+          import re
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          if not path.is_file():
+              print("Compiler log unavailable: compilation did not start.")
+              raise SystemExit(0)
+          counts = collections.Counter()
+          errors = 0
+          with path.open(errors="replace") as log:
+              for line in log:
+                  line = re.sub(r"\x1b\[[0-9;]*m", "", line)
+                  if re.search(r"\b(?:fatal error|error):", line, re.I):
+                      errors += 1
+                  match = re.search(r"\bwarning:\s*(.*)", line, re.I)
+                  if match:
+                      text = match.group(1).strip()
+                      flag = re.search(r"\[(-W[^\]]+)\]$", text)
+                      key = flag.group(1) if flag else "Other compiler warnings"
+                      counts[key] += 1
+                  elif line.startswith("CMake Warning"):
+                      counts["CMake warnings"] += 1
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print("\n### Compiler diagnostic summary", file=out)
+              print(f"Warning occurrences: **{sum(counts.values())}**; error lines: **{errors}**.", file=out)
+              print("Counts describe emitted diagnostics, not unique source defects or the build result.", file=out)
+              for name, count in counts.most_common(20):
+                  print(f"- {name}: {count}", file=out)
+          PY
 
       - name: Record successful source preparation
         if: ${{ inputs.mode == 'preflight' }}
