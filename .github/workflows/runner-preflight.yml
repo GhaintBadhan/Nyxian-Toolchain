@@ -1,0 +1,26 @@
+name: Public macOS runner preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      - name: Verify runner architecture and installed toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers
+          xcodebuild -version
+          xcodebuild -showsdks
+          ls -d /Applications/Xcode*.app
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
+          sysctl -n hw.logicalcpu hw.memsize
+          df -h "$RUNNER_TEMP"
