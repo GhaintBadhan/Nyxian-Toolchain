@@ -123,7 +123,7 @@ jobs:
           legacy=e70c56c32f54a9c53a30d7c3b1ec3f55da9a9ed1
           git init --object-format=sha256 "$RUNNER_TEMP/native"
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::$auth"
+          echo "::add-mask::$auth" >&3
           git -C "$RUNNER_TEMP/native" -c "http.$GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $auth" \
             fetch --no-tags "$GITHUB_SERVER_URL/$BACKUP_REPOSITORY.git" '+refs/heads/development:refs/remotes/origin/development'
           git -C "$RUNNER_TEMP/native" merge-base --is-ancestor "$native" refs/remotes/origin/development
@@ -257,7 +257,7 @@ jobs:
           echo "Framework candidate generated; full ABI/dependency migration and native source export still required." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Preserve framework candidates and diagnostics in private draft
-        if: ${{ always() && inputs.mode == 'build' && !cancelled() }}
+        if: ${{ always() && !cancelled() }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
