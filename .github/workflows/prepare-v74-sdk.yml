@@ -1,0 +1,153 @@
+name: V7.4 - Prepare iOS 27.2 SDK candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: compiler-modernization-v72
+  cancel-in-progress: false
+jobs:
+  sdk:
+    runs-on: xcode-27
+    timeout-minutes: 35
+    env:
+      BACKUP_REPOSITORY: GhaintBadhan/Nyxian-Extended
+    steps:
+      - name: Locate stable Xcode and prepare SDK inventory privately
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
+          test "$(uname -m)" = arm64
+          test "$GITHUB_REF" = refs/heads/main
+          exec 3>&1
+          exec > "$RUNNER_TEMP/sdk-prepare.log" 2>&1
+          trap 'rc=$?; printf "SDK preparation exit status: %s\n" "$rc" >&3' EXIT
+          cd "$RUNNER_TEMP"
+          mkdir -p sdk-private
+          chosen=""
+          for app in /Applications/Xcode*.app; do
+            test -d "$app/Contents/Developer" || continue
+            actual="$(DEVELOPER_DIR="$app/Contents/Developer" xcodebuild -version 2>/dev/null || true)"
+            if [[ "$actual" = "$(printf 'Xcode 27.2\nBuild version 27B52')" ]]; then
+              chosen="$app/Contents/Developer"
+              break
+            fi
+          done
+          test -n "$chosen" || { echo "Stable Xcode 27.2 (27B52) not found."; exit 1; }
+          export DEVELOPER_DIR="$chosen"
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.2
+          export SDK_SOURCE="$(xcrun --sdk iphoneos --show-sdk-path)"
+          export SDK_BUILD="$(xcrun --sdk iphoneos --show-sdk-build-version)"
+          test -d "$SDK_SOURCE"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 - <<'PY'
+          import os, pathlib, zipfile, stat, hashlib, json
+          root = pathlib.Path(os.environ["SDK_SOURCE"]).resolve(strict=True)
+          out = pathlib.Path("sdk-private")
+          settings = json.loads((root/"SDKSettings.json").read_text())
+          assert settings["Version"] == "27.2", settings.get("Version")
+          assert settings["CanonicalName"] == "iphoneos27.2", settings.get("CanonicalName")
+          required = ["SDKSettings.json", "SDKSettings.plist",
+                      "System/Library/Frameworks/UIKit.framework/Headers/UIKit.h",
+                      "System/Library/Frameworks/Foundation.framework/Headers/Foundation.h",
+                      "System/Library/Frameworks/SwiftUI.framework/Modules",
+                      "usr/include", "usr/lib/libSystem.tbd"]
+          for name in required:
+              assert (root/name).exists(), name
+          entries = {}
+          resolved_count = 0
+          total = 0
+          def walk(src, logical, ancestors, archive):
+              global resolved_count, total
+              target = src.resolve(strict=True)
+              assert target.is_relative_to(root), f"SDK link escapes root: {logical}"
+              if src.is_symlink():
+                  resolved_count += 1
+              st = target.stat()
+              if stat.S_ISDIR(st.st_mode):
+                  assert target not in ancestors, f"SDK symlink cycle: {logical}"
+                  info = zipfile.ZipInfo.from_file(target,logical)
+                  archive.writestr(info,b"")
+                  for child in sorted(target.iterdir(), key=lambda p: p.name):
+                      walk(child,logical+"/"+child.name,ancestors|{target},archive)
+              elif stat.S_ISREG(st.st_mode):
+                  assert logical not in entries, logical
+                  assert len(entries) < 250000
+                  total += st.st_size
+                  assert total < 4*1024**3, "SDK unexpectedly large"
+                  info = zipfile.ZipInfo.from_file(target,logical)
+                  info.compress_type = zipfile.ZIP_DEFLATED
+                  info._compresslevel = 9
+                  with archive.open(info,"w",force_zip64=st.st_size>=2**31) as dst, target.open("rb") as source:
+                      digest = hashlib.sha256()
+                      size = 0
+                      while chunk := source.read(1024*1024):
+                          digest.update(chunk)
+                          dst.write(chunk)
+                          size += len(chunk)
+                  assert size == st.st_size
+                  entries[logical] = {"sha256":digest.hexdigest(),"bytes":size}
+              else:
+                  raise RuntimeError(f"Unsupported SDK entry: {logical}")
+          path = out/"iPhoneOS27.2.sdk.zip"
+          with zipfile.ZipFile(path,"w",compression=zipfile.ZIP_DEFLATED,compresslevel=9,allowZip64=True) as archive:
+              walk(root,"iPhoneOS27.2.sdk",set(),archive)
+          with zipfile.ZipFile(path) as archive:
+              assert archive.testzip() is None
+              assert len(set(archive.namelist())) == len(archive.namelist())
+              assert all(not stat.S_ISLNK(i.external_attr >> 16) for i in archive.infolist())
+              assert sum(not i.is_dir() for i in archive.infolist()) == len(entries)
+              for i in archive.infolist():
+                  if not i.is_dir():
+                      with archive.open(i) as f:
+                          digest = hashlib.sha256()
+                          while chunk := f.read(1024*1024):
+                              digest.update(chunk)
+                          assert digest.hexdigest() == entries[i.filename]["sha256"]
+          manifest = {"sdk":"27.2","sdk_build":os.environ["SDK_BUILD"],
+                      "xcode":"27.2","xcode_build":"27B52",
+                      "baseline_sha256":"160f15dd4de5f9ac339ea786a955bf9ad8720654d57ec1446f3034ec50a58941",
+                      "symlink_policy":"internal aliases materialized; reject external links and cycles",
+                      "symlinks_resolved":resolved_count,"regular_files":len(entries),
+                      "uncompressed_bytes":total,"files":entries,
+                      "status":"SDK acquisition only; not native compiler compatibility tested"}
+          (out/"sdk-manifest.json").write_text(json.dumps(manifest,indent=2,sort_keys=True)+"\n")
+          print("SDK inventory verified:",len(entries),"files",total,"bytes")
+          PY
+          touch "$RUNNER_TEMP/sdk-candidate-complete"
+      - name: Preserve SDK candidate or diagnostics in private draft
+        if: ${{ always() && !cancelled() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
+          dir="$RUNNER_TEMP/sdk-release"
+          mkdir "$dir"
+          status=diagnostics-only
+          if [[ -f "$RUNNER_TEMP/sdk-candidate-complete" ]]; then
+            cp "$RUNNER_TEMP/sdk-private/iPhoneOS27.2.sdk.zip" "$dir/"
+            cp "$RUNNER_TEMP/sdk-private/sdk-manifest.json" "$dir/"
+            status=sdk-candidate
+          fi
+          if [[ -f "$RUNNER_TEMP/sdk-prepare.log" ]]; then cp "$RUNNER_TEMP/sdk-prepare.log" "$dir/"; fi
+          cd "$dir"
+          printf 'run_id=%s\nstatus=%s\n' "$GITHUB_RUN_ID" "$status" > result.txt
+          shasum -a 256 ./* > "$RUNNER_TEMP/sdk-SHA256SUMS"
+          mv "$RUNNER_TEMP/sdk-SHA256SUMS" SHA256SUMS
+          tag="sdk-v74-27.2-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh release create "$tag" --repo "$BACKUP_REPOSITORY" --draft --target main \
+            --title "V7.4 private iOS SDK candidate $tag" \
+            --notes "Private SDK acquisition and inventory only. $status. No compiler rebuild or native compatibility claim." ./*
+          rid="$(gh api --paginate "repos/$BACKUP_REPOSITORY/releases" | jq -r --arg tag "$tag" '.[] | select(.draft == true and .tag_name == $tag) | .id')"
+          [[ "$rid" =~ ^[0-9]+$ ]]
+          for file in ./*; do printf '%s\t%s\n' "$(basename "$file")" "$(stat -f %z "$file")"; done | LC_ALL=C sort > "$RUNNER_TEMP/sdk-expected.tsv"
+          gh api --paginate "repos/$BACKUP_REPOSITORY/releases/$rid/assets" | jq -r '.[] | select(.state == "uploaded") | [.name,.size] | @tsv' | LC_ALL=C sort > "$RUNNER_TEMP/sdk-remote.tsv"
+          cmp "$RUNNER_TEMP/sdk-expected.tsv" "$RUNNER_TEMP/sdk-remote.tsv"
+          printf 'Private SDK draft: **%s** (%s).\n' "$tag" "$status" >> "$GITHUB_STEP_SUMMARY"
