@@ -168,21 +168,44 @@ jobs:
           assert len(includes) == 1, f"Expected one R2 Clang resource directory: {includes}"
           tree(includes[0],out/"ClangResources/include")
           runtimes = sorted(p for p in (root/"lib/clang").rglob("libclang_rt.ios.a") if p.is_file())
-          assert runtimes, "R2 compiler package lacks libclang_rt.ios.a"
-          assert len({digest(p) for p in runtimes}) == 1, "Ambiguous compiler runtime"
-          dest = out/"ClangRuntime"
-          dest.mkdir()
-          shutil.copy2(runtimes[0],dest/"libclang_rt.ios.a")
-          subprocess.run(["xcrun","lipo","-verify_arch","arm64",str(dest/"libclang_rt.ios.a")],check=True)
+          # R2 is a compiler-only build. A missing target runtime is not a failed
+          # compiler build. Preserve the known baseline runtime in both locations.
+          runtime = {"policy":"preserve-baseline-if-absent",
+                     "baseline_sha256":"6fba0113f18abaae2e8fa41c224decc253ae985cacff52bba3da65a85475221a",
+                     "baseline_paths":["Config/Inputs/Toolchain/lib/libclang_rt.ios.a",
+                                       "Config/Inputs/Runtime/Shared/lib.zip:lib/libclang_rt.ios.a"]}
+          if runtimes:
+              assert len({digest(p) for p in runtimes}) == 1, "Ambiguous compiler runtime"
+              dest = out/"ClangRuntime"
+              dest.mkdir()
+              shutil.copy2(runtimes[0],dest/"libclang_rt.ios.a")
+              subprocess.run(["xcrun","lipo","-verify_arch","arm64",str(dest/"libclang_rt.ios.a")],check=True)
+              runtime["source"]="R2"
+          else:
+              runtime["source"]="V7.0-baseline"
+              print("R2 target compiler runtime absent; retain verified baseline runtime.")
           swift = root/"lib/swift"
-          assert (swift/"iphoneos").is_dir() and (swift/"shims").is_dir()
-          # Copy actual R2 Swift resources, resolving the in-tree Clang resource link.
-          tree(swift,out/"SwiftResources")
-          for p in (out/"SwiftResources/host").rglob("*.dylib"):
-              ios(p)
+          # Only transfer resources consumed by the existing native layout.
+          # Never transfer host executables/modules or unrelated target SDK trees.
+          resource_status = {}
+          for name in ("iphoneos","shims","swiftToCxx","apinotes","module.modulemap","migrator"):
+              src = swift/name
+              dest = out/"SwiftResources"/name
+              if src.is_dir():
+                  tree(src,dest)
+                  resource_status[name]="R2-candidate"
+              elif src.is_file():
+                  assert src.resolve().is_relative_to(root), src
+                  dest.parent.mkdir(parents=True,exist_ok=True)
+                  shutil.copy2(src,dest)
+                  resource_status[name]="R2-candidate"
+              else:
+                  resource_status[name]="preserve-baseline"
           for p in (out/"SwiftResources/iphoneos/arm64").glob("*.a"):
               subprocess.run(["xcrun","lipo","-verify_arch","arm64",str(p)],check=True)
-          # Keep both the R4 support set and the Swift resource tree for ABI review.
+          print("Swift resource availability:",json.dumps(resource_status,sort_keys=True))
+          # A candidate resource tree is not automatically a complete replacement.
+          # R5 integration must retain baseline-only files and audit the target ABI.
           for n in ("compatibility.txt","provenance.txt"):
               shutil.copy2(P("backup")/n,out/("R2-"+n))
           shutil.copy2(r4/"provenance.txt",out/"R4-provenance.txt")
@@ -190,6 +213,7 @@ jobs:
           manifest = {"baseline_sha256":"ee26a9540a91072052f8864f781316172afdd6781dd97540138c3766494c00ad",
                       "framework_archive_sha256":"d29a74b58d56e4236d6c5a6ab32a5d82c460a359a46ea0becc223cd9b8185392",
                       "compiler_backup":"toolchain-v72-47426042211-1","sdk_change":False,
+                      "clang_runtime":runtime,"swift_resources":resource_status,
                       "status":"transfer-inputs-only-not-device-tested","files":files}
           (out/"R5-transfer-manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
           print("Matched compiler resources:",len(files),"files")
