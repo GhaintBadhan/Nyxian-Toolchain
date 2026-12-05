@@ -1,0 +1,107 @@
+name: Promote Nyxian Extended V7.4 R3 source
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nyxian-extended-source-promotion
+  cancel-in-progress: false
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TARGET_REPOSITORY: GhaintBadhan/Nyxian-Extended
+      BASELINE: 38cf24d5365e8082a1f49031968e569b5bf15cb145cc9b6efa148ecde321c1e1
+      PACKAGE: Nyxian-Extended-v7.4-R3-source-import.zip
+      PACKAGE_SHA: b18a7ddbe39f5007620a34874a913279cf0e4d375c43e5c9b9922edb75dbe142
+    steps:
+      - name: Verify and promote private source snapshot
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = GhaintBadhan/Nyxian-Toolchain
+          test "$GITHUB_REF" = refs/heads/main
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$TARGET_REPOSITORY" --jq .private)" = true
+          exec 3>&1
+          exec > "$RUNNER_TEMP/source-promotion.log" 2>&1
+          trap 'rc=$?; printf "Private source promotion exit status: %s\n" "$rc" >&3' EXIT
+          cd "$RUNNER_TEMP"
+          git init --object-format=sha256 --initial-branch=main source
+          cd source
+          git remote add origin "https://github.com/$TARGET_REPOSITORY.git"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main' '+refs/heads/archive/pre-v7.4-r3:refs/remotes/origin/archive/pre-v7.4-r3'
+          test "$(git rev-parse refs/remotes/origin/archive/pre-v7.4-r3)" = "$BASELINE"
+          git checkout -B main refs/remotes/origin/main
+          git merge-base --is-ancestor "$BASELINE" HEAD
+          # Refuse any unrelated changes or stale source promotion.
+          test "$(git diff --name-status "$BASELINE" HEAD)" = "$(printf 'A\t%s' "$PACKAGE")"
+          printf '%s  %s\n' "$PACKAGE_SHA" "$PACKAGE" | sha256sum -c -
+          export STAGING="$RUNNER_TEMP/validated-source"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, stat, zipfile
+          stage = pathlib.Path(os.environ["STAGING"])
+          stage.mkdir()
+          with zipfile.ZipFile(os.environ["PACKAGE"]) as z:
+              assert z.testzip() is None
+              names = z.namelist()
+              assert len(names) == len(set(names))
+              m = json.loads(z.read("source-manifest.json"))
+              assert m["project"] == "Nyxian Extended"
+              assert m["version"] == "7.4 R3" and m["build"] == "20261205.8"
+              assert m["archive_sha256"] == "eb2273262a4c0dd6b5bd7bb5c5d5c0b6e015079270b7c9f939665b8f6c2fc999"
+              assert len(m["files"]) == 563
+              assert set(names) == set(m["files"]) | {"README.md","source-manifest.json"}
+              assert sum(i.file_size for i in z.infolist()) < 16*1024*1024
+              for i in z.infolist():
+                  n = i.filename
+                  p = pathlib.PurePosixPath(n)
+                  assert not p.is_absolute() and ".." not in p.parts and "\\" not in n
+                  assert not i.is_dir() and not stat.S_ISLNK(i.external_attr >> 16)
+                  assert n in {"README.md","source-manifest.json"} or n.startswith("Nyxian/")
+                  assert not n.startswith("Nyxian/Config/Inputs/")
+                  b = z.read(i)
+                  if n in m["files"]:
+                      assert hashlib.sha256(b).hexdigest() == m["files"][n], n
+                  target = stage.joinpath(*p.parts)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(b)
+              assert z.read("README.md").startswith(b"# Nyxian Extended\n")
+          for n in ["Nyxian/Source/LICENSES/EPSLv1.1.txt",
+                    "Nyxian/Source/LICENSES/AGPLv3.txt",
+                    "Nyxian/Config/SelfHosting.json","Nyxian/Config/Project.plist"]:
+              assert (stage/n).is_file()
+          PY
+          # Preserve the historical tooling and migration manifest; replace only
+          # the current native source tree and its authoritative README/manifest.
+          git rm -r Nyxian
+          cp -a "$STAGING/Nyxian" .
+          cp "$STAGING/README.md" README.md
+          cp "$STAGING/source-manifest.json" source-manifest.json
+          git rm "$PACKAGE"
+          git add Nyxian README.md source-manifest.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Nyxian Extended V7.4 R3: promote device-verified native source and consolidate documentation"
+          python3 - <<'PY'
+          import hashlib,json,pathlib,subprocess
+          m=json.loads(pathlib.Path("source-manifest.json").read_text())
+          files=subprocess.check_output(["git","ls-tree","-r","--name-only","HEAD","Nyxian"],text=True).splitlines()
+          assert set(files)==set(m["files"])
+          for n,h in m["files"].items():
+              b=subprocess.check_output(["git","show","HEAD:"+n])
+              assert hashlib.sha256(b).hexdigest()==h,n
+          PY
+          test "$(gh api "repos/$TARGET_REPOSITORY" --jq .private)" = true
+          git push origin HEAD:refs/heads/main
+          commit="$(git rev-parse HEAD)"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$commit"
+          git config --local --unset-all http.https://github.com/.extraheader
+          printf 'Promoted verified source to private Nyxian Extended main: %s\n' "$commit" >&3
+          printf 'V7.4 R3 source promotion verified. Main commit: %s\n' "$commit" >> "$GITHUB_STEP_SUMMARY"
