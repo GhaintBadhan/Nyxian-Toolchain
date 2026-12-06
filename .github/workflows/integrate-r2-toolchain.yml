@@ -1,19 +1,19 @@
-name: V7.8 R2 - Private LTO framework repair
+name: V7.8 R3 - Private LTO framework repair
 on:
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: v78-r2-lto-framework
+  group: v78-r3-lto-framework
   cancel-in-progress: false
 jobs:
   frameworks:
-    if: github.ref == 'refs/heads/v78-r2-lto-framework'
+    if: github.ref == 'refs/heads/v78-r3-lto-framework'
     runs-on: xcode-27
     timeout-minutes: 90
     env:
       BACKUP_REPOSITORY: GhaintBadhan/Nyxian-Extended
-      R2_PRIVATE_REF: f1d7a1c96490cf87749b5d61f5772664a2ee9c392135d1b570a4a19ac7173207
+      R3_PRIVATE_REF: 379024a883eb0cd851d15076936cbed777ead87f2cf73308523af4812974125e
     steps:
       - name: Verify runner and fetch pinned private build instructions
         shell: bash
@@ -30,11 +30,11 @@ jobs:
             exit 1
           fi
           test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
-          mkdir "$RUNNER_TEMP/private-v78-r2"
+          mkdir "$RUNNER_TEMP/private-v78-r3"
           gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$BACKUP_REPOSITORY/contents/Toolchain/Scripts/build-v78-r2-frameworks.sh?ref=f1d7a1c96490cf87749b5d61f5772664a2ee9c392135d1b570a4a19ac7173207" \
-            > "$RUNNER_TEMP/private-v78-r2/build.sh" 2> "$RUNNER_TEMP/private-v78-r2/fetch-instructions.log"
-          bash -n "$RUNNER_TEMP/private-v78-r2/build.sh" 2>> "$RUNNER_TEMP/private-v78-r2/fetch-instructions.log"
+            "repos/$BACKUP_REPOSITORY/contents/Toolchain/Scripts/build-v78-r3-frameworks.sh?ref=379024a883eb0cd851d15076936cbed777ead87f2cf73308523af4812974125e" \
+            > "$RUNNER_TEMP/private-v78-r3/build.sh" 2> "$RUNNER_TEMP/private-v78-r3/fetch-instructions.log"
+          bash -n "$RUNNER_TEMP/private-v78-r3/build.sh" 2>> "$RUNNER_TEMP/private-v78-r3/fetch-instructions.log"
           echo "Pinned private build instructions retrieved."
 
       - name: Verify exact framework source
@@ -44,7 +44,7 @@ jobs:
           GIT_TERMINAL_PROMPT: "0"
         run: |
           set -euo pipefail
-          if ! bash "$RUNNER_TEMP/private-v78-r2/build.sh" source > "$RUNNER_TEMP/private-v78-r2/source.log" 2>&1; then
+          if ! bash "$RUNNER_TEMP/private-v78-r3/build.sh" source > "$RUNNER_TEMP/private-v78-r3/source.log" 2>&1; then
             echo "::error::Private source verification failed; see private diagnostics."
             exit 1
           fi
@@ -56,17 +56,17 @@ jobs:
           GH_TOKEN: ${{ secrets.LLVM_TOOLCHAIN_READ_TOKEN || secrets.NYXIAN_BACKUP_TOKEN }}
         run: |
           set -euo pipefail
-          if ! bash "$RUNNER_TEMP/private-v78-r2/build.sh" restore > "$RUNNER_TEMP/private-v78-r2/restore.log" 2>&1; then
+          if ! bash "$RUNNER_TEMP/private-v78-r3/build.sh" restore > "$RUNNER_TEMP/private-v78-r3/restore.log" 2>&1; then
             echo "::error::Compiler restoration failed. Check private diagnostics and cross-repository Actions read permission."
             exit 1
           fi
           echo "Modular compiler restored and verified."
 
-      - name: Prepare framework-only project and hash-checked R1-to-R2 repair
+      - name: Prepare framework-only project and hash-checked R1-to-R3 repair
         shell: bash
         run: |
           set -euo pipefail
-          if ! bash "$RUNNER_TEMP/private-v78-r2/build.sh" stage > "$RUNNER_TEMP/private-v78-r2/stage.log" 2>&1; then
+          if ! bash "$RUNNER_TEMP/private-v78-r3/build.sh" stage > "$RUNNER_TEMP/private-v78-r3/stage.log" 2>&1; then
             echo "::error::Framework staging failed; see private diagnostics."
             exit 1
           fi
@@ -76,7 +76,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! bash "$RUNNER_TEMP/private-v78-r2/build.sh" build > "$RUNNER_TEMP/private-v78-r2/build.log" 2>&1; then
+          if ! bash "$RUNNER_TEMP/private-v78-r3/build.sh" build > "$RUNNER_TEMP/private-v78-r3/build.log" 2>&1; then
             echo "::error::Framework build failed; see private diagnostics."
             exit 1
           fi
@@ -86,11 +86,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! bash "$RUNNER_TEMP/private-v78-r2/build.sh" validate > "$RUNNER_TEMP/private-v78-r2/validate.log" 2>&1; then
+          if ! bash "$RUNNER_TEMP/private-v78-r3/build.sh" validate > "$RUNNER_TEMP/private-v78-r3/validate.log" 2>&1; then
             echo "::error::Framework validation failed; see private diagnostics."
             exit 1
           fi
-          if ! bash "$RUNNER_TEMP/private-v78-r2/build.sh" package > "$RUNNER_TEMP/private-v78-r2/package.log" 2>&1; then
+          if ! bash "$RUNNER_TEMP/private-v78-r3/build.sh" package > "$RUNNER_TEMP/private-v78-r3/package.log" 2>&1; then
             echo "::error::Framework packaging failed; see private diagnostics."
             exit 1
           fi
@@ -106,30 +106,30 @@ jobs:
           umask 077
           test -n "$GH_TOKEN"
           test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
-          dir="$RUNNER_TEMP/private-v78-r2-output"
+          dir="$RUNNER_TEMP/private-v78-r3-output"
           mkdir "$dir"
-          for f in "$RUNNER_TEMP/private-v78-r2/"*.log "$RUNNER_TEMP/framework-build.log" "$RUNNER_TEMP/framework-output/"*.txt; do
+          for f in "$RUNNER_TEMP/private-v78-r3/"*.log "$RUNNER_TEMP/framework-build.log" "$RUNNER_TEMP/framework-output/"*.txt; do
             if [[ -s "$f" ]]; then cp "$f" "$dir/"; fi
           done
           status=diagnostics-only
-          candidate="$RUNNER_TEMP/Nyxian-V78-R2-LTO-Frameworks.tar.gz"
-          if [[ -f "$RUNNER_TEMP/v78-r2-package-complete" && -s "$candidate" ]]; then
+          candidate="$RUNNER_TEMP/Nyxian-V78-R3-LTO-Frameworks.tar.gz"
+          if [[ -f "$RUNNER_TEMP/v78-r3-package-complete" && -s "$candidate" ]]; then
             mv "$candidate" "$dir/"
             status=candidate
           fi
           cd "$dir"
           printf 'run_id=%s\nworkflow_commit=%s\nstatus=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$status" > result.txt
-          shasum -a 256 ./* > "$RUNNER_TEMP/private-v78-r2-SHA256SUMS"
-          mv "$RUNNER_TEMP/private-v78-r2-SHA256SUMS" SHA256SUMS
+          shasum -a 256 ./* > "$RUNNER_TEMP/private-v78-r3-SHA256SUMS"
+          mv "$RUNNER_TEMP/private-v78-r3-SHA256SUMS" SHA256SUMS
           shasum -a 256 -c SHA256SUMS >/dev/null
-          tag="frameworks-v78-r2-lto-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tag="frameworks-v78-r3-lto-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           gh release create "$tag" --repo "$BACKUP_REPOSITORY" --draft --target main \
-            --title "Nyxian V7.8 R2 LTO framework repair $tag" \
+            --title "Nyxian V7.8 R3 LTO framework repair $tag" \
             --notes "Private candidate or diagnostics. No public distribution. Device verification pending." \
-            ./* > "$RUNNER_TEMP/private-v78-r2-release.log" 2>&1
+            ./* > "$RUNNER_TEMP/private-v78-r3-release.log" 2>&1
           rid="$(gh api --paginate "repos/$BACKUP_REPOSITORY/releases" | jq -r --arg tag "$tag" '.[] | select(.draft == true and .tag_name == $tag) | .id')"
           [[ "$rid" =~ ^[0-9]+$ ]]
-          for f in ./*; do printf '%s\t%s\n' "${f#./}" "$(stat -f %z "$f")"; done | LC_ALL=C sort > "$RUNNER_TEMP/private-v78-r2-expected.tsv"
-          gh api --paginate "repos/$BACKUP_REPOSITORY/releases/$rid/assets" | jq -r '.[] | select(.state == "uploaded") | [.name,.size] | @tsv' | LC_ALL=C sort > "$RUNNER_TEMP/private-v78-r2-remote.tsv"
-          cmp -s "$RUNNER_TEMP/private-v78-r2-expected.tsv" "$RUNNER_TEMP/private-v78-r2-remote.tsv"
+          for f in ./*; do printf '%s\t%s\n' "${f#./}" "$(stat -f %z "$f")"; done | LC_ALL=C sort > "$RUNNER_TEMP/private-v78-r3-expected.tsv"
+          gh api --paginate "repos/$BACKUP_REPOSITORY/releases/$rid/assets" | jq -r '.[] | select(.state == "uploaded") | [.name,.size] | @tsv' | LC_ALL=C sort > "$RUNNER_TEMP/private-v78-r3-remote.tsv"
+          cmp -s "$RUNNER_TEMP/private-v78-r3-expected.tsv" "$RUNNER_TEMP/private-v78-r3-remote.tsv"
           printf 'Private draft: **%s** (%s; asset sizes verified).\n' "$tag" "$status" >> "$GITHUB_STEP_SUMMARY"
