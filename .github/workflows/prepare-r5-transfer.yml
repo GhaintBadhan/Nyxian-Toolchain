@@ -1,257 +1,187 @@
-name: V7.2 R5 — Native compiler transfer bundle
-
+name: V7.7 R1 - Private native compiler transfer
 on:
   workflow_dispatch:
 permissions:
   contents: read
-
 concurrency:
-  group: compiler-modernization-v72
+  group: v77-native-transfer
   cancel-in-progress: false
-
 jobs:
-  frameworks:
+  transfer:
+    if: github.ref == 'refs/heads/v77-native-transfer'
     runs-on: xcode-27
-    timeout-minutes: 60
+    timeout-minutes: 45
     env:
       BACKUP_REPOSITORY: GhaintBadhan/Nyxian-Extended
     steps:
-      - name: Verify public runner and known R2 environment
+      - name: Restore pinned compiler candidate without rebuilding
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
+          LLVM_TOKEN: ${{ secrets.LLVM_TOOLCHAIN_READ_TOKEN || secrets.NYXIAN_BACKUP_TOKEN }}
         run: |
           set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/main
-          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = false
+          umask 077
           test "$(uname -m)" = arm64
           test "$(xcodebuild -version)" = "$(printf 'Xcode 27.1\nBuild version 27A9275')"
-          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.1
-          df -h "$RUNNER_TEMP"
-
-      - name: Restore only verified R2 binaries (no compiler rebuild)
+          test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
+          mkdir "$RUNNER_TEMP/private-v77"
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$BACKUP_REPOSITORY/contents/Toolchain/Scripts/build-v76-modular-frameworks.sh?ref=3edc1e9134c80517dfb3449f97ef699ad8e27a57ae5d8a4b6a2bdd5d2bde50ce" \
+            > "$RUNNER_TEMP/private-v77/build.sh"
+          bash -n "$RUNNER_TEMP/private-v77/build.sh"
+          if ! GH_TOKEN="$LLVM_TOKEN" bash "$RUNNER_TEMP/private-v77/build.sh" restore > "$RUNNER_TEMP/private-v77/restore.log" 2>&1; then
+            echo "::error::Pinned compiler restoration failed; see private diagnostics."
+            exit 1
+          fi
+          echo "Pinned compiler restored."
+      - name: Restore private framework candidate
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
         run: |
           set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/private-v77"
           exec 3>&1
-          exec > "$RUNNER_TEMP/restore-r2.log" 2>&1
-          trap 'rc=$?; printf "Private integration step exit status: %s\\n" "$rc" >&3' EXIT
-          test -n "$GH_TOKEN" || { echo "::error::NYXIAN_BACKUP_TOKEN is required."; exit 1; }
-          test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
-          dir="$RUNNER_TEMP/backup"
-          mkdir -p "$dir" "$RUNNER_TEMP/r2"
-          cd "$dir"
-          rid=469868170
-          gh api "repos/$BACKUP_REPOSITORY/releases/$rid" | jq -e '.draft == true and .tag_name == "toolchain-v72-47426042211-1"' >/dev/null
-          gh api "repos/$BACKUP_REPOSITORY/releases/$rid/assets?per_page=100" | jq -r '.[] | select(.state == "uploaded") | [.id,.name,.size] | @tsv' | LC_ALL=C sort > remote.tsv
-          printf '%s\n' $'834518081\tprovenance.txt\t3950' $'834518082\tcompatibility.txt\t442' $'834518083\tSHA256SUMS\t257' $'834518086\ttoolchain.tar.gz.part-aaa\t1110282240' | LC_ALL=C sort > expected.tsv
-          cmp remote.tsv expected.tsv
-          while IFS=$'\t' read -r id name size; do
-            gh api -H 'Accept: application/octet-stream' "repos/$BACKUP_REPOSITORY/releases/assets/$id" > "$name"
-            test "$(stat -f %z "$name")" = "$size"
-          done < expected.tsv
+          exec > framework-restore.log 2>&1
+          trap 'rc=$?; printf "Private framework restore exit status: %s\n" "$rc" >&3' EXIT
+          gh api "repos/$BACKUP_REPOSITORY/releases/471011573" | jq -e '.draft == true and .tag_name == "frameworks-v76-modular-47626450694-1"' >/dev/null
+          gh api "repos/$BACKUP_REPOSITORY/releases/assets/840077046" | jq -e '.name == "Nyxian-V76-Modular-Frameworks.tar.gz" and .size == 55688669 and .state == "uploaded"' >/dev/null
+          gh api -H 'Accept: application/octet-stream' "repos/$BACKUP_REPOSITORY/releases/assets/840077046" > frameworks.tar.gz
+          printf '%s\n' 'bcbab0cc21a818705d7842c46534a04350dd862365cbbb639e90faf5e573f005  frameworks.tar.gz' | shasum -a 256 -c
           python3 - <<'PY'
-          import pathlib, re
-          p = pathlib.Path(".")
-          lines = (p / "SHA256SUMS").read_text().splitlines()
-          matches = [re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9._-]+)", s) for s in lines]
-          assert len(matches) == 3 and all(matches)
-          assert {m[2] for m in matches} == {"compatibility.txt", "provenance.txt", "toolchain.tar.gz.part-aaa"}
-          c = (p / "compatibility.txt").read_text().splitlines()
-          for value in ("compiler_profile=ios-native-swift-6.4.2-v72",
-                        "swift_source=swift-6.4.2-RELEASE", "ios_sdk=27.1", "runner_arch=arm64",
-                        "swift_commit=83eb12448e4323abbf81b0153dced2faff02d22f",
-                        "llvm_commit=fb5f84d903a3b4e7aea15cd5666598a46f56c833"):
-              assert value in c, value
-          assert "run_id=47426042211" in (p / "provenance.txt").read_text().splitlines()
-          PY
-          shasum -a 256 -c SHA256SUMS
-          python3 - "$RUNNER_TEMP/r2" <<'PY'
-          import pathlib, sys, tarfile
-          dest = pathlib.Path(sys.argv[1])
-          prefixes = ("Frameworks/CoreCompiler/CoreCompilerSupportLibs", "LLVM-On-iOS/SwiftToolchain.zip")
-          with tarfile.open("toolchain.tar.gz.part-aaa", "r:gz") as t:
-              members = t.getmembers()
-              for m in members:
-                  p = pathlib.PurePosixPath(m.name)
-                  assert not p.is_absolute() and ".." not in p.parts
-                  assert any(m.name == a or m.name.startswith(a + "/") for a in prefixes), m.name
-                  assert m.isfile() or m.isdir() or m.issym() or m.islnk(), m.name
-              t.extractall(dest, filter="data")
-          PY
-          root="$RUNNER_TEMP/r2"
-          archive="$(find "$root/Frameworks/CoreCompiler/CoreCompilerSupportLibs/LLVM.xcframework" -name llvm.a -type f)"
-          test -f "$archive"
-          xcrun lipo -verify_arch arm64 "$archive"
-          xcrun nm -gUj "$archive" > "$RUNNER_TEMP/r2-symbols.txt"
-          for symbol in cmark_iter_free cmark_iter_get_node cmark_iter_new cmark_iter_next cmark_node_free cmark_node_get_attributes cmark_node_get_fence_info cmark_node_get_heading_level cmark_node_get_list_type cmark_node_get_literal cmark_node_get_title cmark_node_get_type cmark_node_get_url cmark_parse_document; do
-            grep -Fxq "_$symbol" "$RUNNER_TEMP/r2-symbols.txt"
-          done
-          unzip -tq "$root/LLVM-On-iOS/SwiftToolchain.zip"
-          mkdir "$RUNNER_TEMP/toolchain-probe"
-          for tool in swiftc swift-frontend clang; do
-            unzip -p "$root/LLVM-On-iOS/SwiftToolchain.zip" "SwiftToolchain/usr/bin/$tool" > "$RUNNER_TEMP/toolchain-probe/$tool"
-            xcrun lipo -verify_arch arm64 "$RUNNER_TEMP/toolchain-probe/$tool"
-            xcrun vtool -show-build "$RUNNER_TEMP/toolchain-probe/$tool" | tee "$RUNNER_TEMP/toolchain-probe/$tool.platform"
-            grep -Eq '^[[:space:]]*platform[[:space:]]+IOS[[:space:]]*$' "$RUNNER_TEMP/toolchain-probe/$tool.platform"
-          done
-          rm -rf "$RUNNER_TEMP/toolchain-probe"
-          rm -f toolchain.tar.gz.part-aaa
-          echo "R2 backup verified without invoking LLVM or Swift compilation." >> "$GITHUB_STEP_SUMMARY"
-
-
-      - name: Collect matching R4 framework binaries and R2 compiler resources
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
-        run: |
-          set -euo pipefail
-          exec 3>&1
-          exec > "$RUNNER_TEMP/r5-collect.log" 2>&1
-          trap 'rc=$?; printf "Private collection step exit status: %s\\n" "$rc" >&3' EXIT
-          cd "$RUNNER_TEMP"
-          test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
-          gh api "repos/$BACKUP_REPOSITORY/releases/469897531" | jq -e '.draft == true and .tag_name == "frameworks-v72-r4-47456352319-1"' >/dev/null
-          gh api "repos/$BACKUP_REPOSITORY/releases/assets/834642243" | jq -e '.state == "uploaded" and .size == 133943487 and .name == "Nyxian-V72-R4-framework-candidates.tar.gz"' >/dev/null
-          gh api -H 'Accept: application/octet-stream' "repos/$BACKUP_REPOSITORY/releases/assets/834642243" > r4.tar.gz
-          printf '%s  %s\n' d29a74b58d56e4236d6c5a6ab32a5d82c460a359a46ea0becc223cd9b8185392 r4.tar.gz | shasum -a 256 -c -
-          unset GH_TOKEN
-          mkdir r4-input r5-transfer r2-toolchain
-          python3 - <<'PY'
-          import pathlib, tarfile, zipfile
-          with tarfile.open("r4.tar.gz") as t:
+          import tarfile
+          from pathlib import PurePosixPath
+          with tarfile.open("frameworks.tar.gz") as t:
               for m in t.getmembers():
-                  p = pathlib.PurePosixPath(m.name)
-                  assert not p.is_absolute() and ".." not in p.parts, m.name
-                  assert m.isfile() or m.isdir() or m.issym() or m.islnk(), m.name
-              t.extractall("r4-input", filter="data")
-          with zipfile.ZipFile("r2/LLVM-On-iOS/SwiftToolchain.zip") as z:
-              for n in z.namelist():
-                  p = pathlib.PurePosixPath(n)
-                  assert not p.is_absolute() and ".." not in p.parts, n
-                  assert n.startswith("SwiftToolchain/"), n
+                  p=PurePosixPath(m.name)
+                  assert not p.is_absolute() and ".." not in p.parts
+                  assert m.isfile() or m.isdir() or m.issym() or m.islnk()
+              t.extractall("frameworks", filter="data")
           PY
-          (cd r4-input; shasum -a 256 -c SHA256SUMS)
-          unzip -q r2/LLVM-On-iOS/SwiftToolchain.zip -d r2-toolchain
+          (cd frameworks; shasum -a 256 -c SHA256SUMS)
+      - name: Collect matched framework and native compiler resource inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/private-v77"
+          exec 3>&1
+          exec > transfer.log 2>&1
+          trap 'rc=$?; printf "Private transfer preparation exit status: %s\n" "$rc" >&3' EXIT
           python3 - <<'PY'
-          import hashlib, json, pathlib, shutil, subprocess, re
-          P = pathlib.Path
-          root = P("r2-toolchain/SwiftToolchain/usr").resolve()
-          out = P("r5-transfer")
-          r4 = P("r4-input")
-          def digest(path):
-              with path.open("rb") as f:
+          import hashlib, json, os, re, shutil, subprocess, zipfile
+          from pathlib import Path, PurePosixPath
+          tmp=Path(os.environ["RUNNER_TEMP"])
+          candidate=Path("frameworks")
+          verified=tmp/"toolchain/verified"
+          out=Path("transfer")
+          out.mkdir()
+          def digest(p):
+              with p.open("rb") as f:
                   return hashlib.file_digest(f,"sha256").hexdigest()
-          def tree(source, dest):
-              assert source.is_dir(), source
-              for p in [source, *source.rglob("*")]:
-                  assert p.resolve().is_relative_to(root), f"Resource link escapes toolchain: {p}"
-              shutil.copytree(source, dest, symlinks=False)
-          def ios(binary):
-              subprocess.run(["xcrun","lipo","-verify_arch","arm64",str(binary)],check=True)
-              meta = subprocess.check_output(["xcrun","vtool","-show-build",str(binary)],text=True)
-              assert re.search(r"(?m)^\s*platform\s+IOS\s*$",meta), str(binary)
-          for name in ("CoreCompiler","MobileDevelopmentKit"):
-              src = r4 / (name+".framework")
-              assert (src/name).is_file()
-              ios(src/name)
-              shutil.copytree(src,out/src.name,symlinks=False)
-          support = r4/"CoreCompilerSupportLibs"
-          assert len(list(support.glob("*.dylib"))) >= 14
-          shutil.copytree(support,out/support.name,symlinks=False)
-          for p in (out/support.name).glob("*.dylib"):
-              ios(p)
-          # Use matching Clang resources, not the runner's Xcode Clang.
-          includes = sorted(p for p in (root/"lib/clang").glob("*/include") if p.is_dir())
-          assert len(includes) == 1, f"Expected one R2 Clang resource directory: {includes}"
-          tree(includes[0],out/"ClangResources/include")
-          runtimes = sorted(p for p in (root/"lib/clang").rglob("libclang_rt.ios.a") if p.is_file())
-          # R2 is a compiler-only build. A missing target runtime is not a failed
-          # compiler build. Preserve the known baseline runtime in both locations.
-          runtime = {"policy":"preserve-baseline-if-absent",
-                     "baseline_sha256":"6fba0113f18abaae2e8fa41c224decc253ae985cacff52bba3da65a85475221a",
-                     "baseline_paths":["Config/Inputs/Toolchain/lib/libclang_rt.ios.a",
-                                       "Config/Inputs/Runtime/Shared/lib.zip:lib/libclang_rt.ios.a"]}
-          if runtimes:
-              assert len({digest(p) for p in runtimes}) == 1, "Ambiguous compiler runtime"
-              dest = out/"ClangRuntime"
-              dest.mkdir()
-              shutil.copy2(runtimes[0],dest/"libclang_rt.ios.a")
-              subprocess.run(["xcrun","lipo","-verify_arch","arm64",str(dest/"libclang_rt.ios.a")],check=True)
-              runtime["source"]="R2"
-          else:
-              runtime["source"]="V7.0-baseline"
-              print("R2 target compiler runtime absent; retain verified baseline runtime.")
-          swift = root/"lib/swift"
-          # Only transfer resources consumed by the existing native layout.
-          # Never transfer host executables/modules or unrelated target SDK trees.
-          resource_status = {}
-          for name in ("iphoneos","shims","swiftToCxx","apinotes","module.modulemap","migrator"):
-              src = swift/name
-              dest = out/"SwiftResources"/name
-              if src.is_dir():
-                  tree(src,dest)
-                  resource_status[name]="R2-candidate"
-              elif src.is_file():
-                  assert src.resolve().is_relative_to(root), src
-                  dest.parent.mkdir(parents=True,exist_ok=True)
-                  shutil.copy2(src,dest)
-                  resource_status[name]="R2-candidate"
-              else:
-                  resource_status[name]="preserve-baseline"
-          for p in (out/"SwiftResources/iphoneos/arm64").glob("*.a"):
+          def ios(p):
               subprocess.run(["xcrun","lipo","-verify_arch","arm64",str(p)],check=True)
-          print("Swift resource availability:",json.dumps(resource_status,sort_keys=True))
-          # A candidate resource tree is not automatically a complete replacement.
-          # R5 integration must retain baseline-only files and audit the target ABI.
-          for n in ("compatibility.txt","provenance.txt"):
-              shutil.copy2(P("backup")/n,out/("R2-"+n))
-          shutil.copy2(r4/"provenance.txt",out/"R4-provenance.txt")
-          files = {str(p.relative_to(out)):digest(p) for p in sorted(out.rglob("*")) if p.is_file()}
-          manifest = {"baseline_sha256":"ee26a9540a91072052f8864f781316172afdd6781dd97540138c3766494c00ad",
-                      "framework_archive_sha256":"d29a74b58d56e4236d6c5a6ab32a5d82c460a359a46ea0becc223cd9b8185392",
-                      "compiler_backup":"toolchain-v72-47426042211-1","sdk_change":False,
-                      "clang_runtime":runtime,"swift_resources":resource_status,
-                      "status":"transfer-inputs-only-not-device-tested","files":files}
-          (out/"R5-transfer-manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
-          print("Matched compiler resources:",len(files),"files")
+              meta=subprocess.check_output(["xcrun","vtool","-show-build",str(p)],text=True)
+              assert re.search(r"(?m)^\s*platform\s+IOS\s*$",meta),str(p)
+          for name in ("CoreCompiler","MobileDevelopmentKit"):
+              src=candidate/(name+".framework")
+              assert (src/name).is_file() and (src/"Headers").is_dir() and (src/"Modules").is_dir()
+              ios(src/name)
+              for p in src.rglob("*"):
+                  assert p.resolve().is_relative_to(src.resolve()),str(p)
+              shutil.copytree(src,out/src.name,symlinks=False)
+          support=out/"CoreCompiler.framework/Frameworks"
+          expected=verified/"CoreCompilerSupportLibs"
+          assert len(list(expected.glob("*.dylib")))==14
+          assert {p.name for p in support.glob("*.dylib")}=={p.name for p in expected.glob("*.dylib")}
+          for p in support.glob("*.dylib"):
+              ios(p)
+              assert digest(p)==digest(expected/p.name),p.name
+          # The candidate's embedded CoreCompiler must not be an older copy.
+          nested=out/"MobileDevelopmentKit.framework/Frameworks/CoreCompiler.framework"
+          if nested.exists():
+              assert digest(nested/"CoreCompiler")==digest(out/"CoreCompiler.framework/CoreCompiler")
+              shutil.rmtree(nested)
+          with zipfile.ZipFile(verified/"SwiftToolchain.zip") as z:
+              for n in z.namelist():
+                  p=PurePosixPath(n)
+                  assert not p.is_absolute() and ".." not in p.parts and p.parts[0]=="SwiftToolchain",n
+          subprocess.run(["unzip","-q",str(verified/"SwiftToolchain.zip"),"-d","native-toolchain"],check=True)
+          root=Path("native-toolchain/SwiftToolchain/usr").resolve()
+          assert root.is_dir()
+          def copy(src,dst):
+              assert src.exists()
+              for p in [src,*src.rglob("*")] if src.is_dir() else [src]:
+                  assert p.resolve().is_relative_to(root),str(p)
+              dst.parent.mkdir(parents=True,exist_ok=True)
+              if src.is_dir(): shutil.copytree(src,dst,symlinks=False)
+              else: shutil.copy2(src,dst)
+          includes=sorted(p for p in (root/"lib/clang").glob("*/include") if p.is_dir())
+          assert len(includes)==1,includes
+          copy(includes[0],out/"ClangResources/include")
+          swift=root/"lib/swift"
+          statuses={}
+          for name in ("iphoneos","shims","swiftToCxx","apinotes","module.modulemap","migrator"):
+              p=swift/name
+              if p.exists():
+                  copy(p,out/"SwiftResources"/name)
+                  statuses[name]="candidate"
+              else:
+                  statuses[name]="preserve-baseline"
+          assert statuses["iphoneos"]=="candidate"
+          runtimes=sorted(p for p in (root/"lib/clang").rglob("libclang_rt.ios.a") if p.is_file())
+          if runtimes:
+              assert len({digest(p) for p in runtimes})==1
+              copy(runtimes[0],out/"ClangRuntime/libclang_rt.ios.a")
+              subprocess.run(["xcrun","lipo","-verify_arch","arm64",str(out/"ClangRuntime/libclang_rt.ios.a")],check=True)
+          for name in ("reassembly-report.json","component-transport.json"):
+              shutil.copy2(tmp/"toolchain"/name,out/name)
+          files={p.relative_to(out).as_posix():digest(p) for p in sorted(out.rglob("*")) if p.is_file()}
+          assert not any(p.is_symlink() for p in out.rglob("*"))
+          manifest={"baseline_sha256":"952b558c66a0ad52990679fbbc01c251e3e0e3df2439e54416f068ab633c7624",
+                    "framework_sha256":"bcbab0cc21a818705d7842c46534a04350dd862365cbbb639e90faf5e573f005",
+                    "compiler_run":47623702334,"framework_run":47626450694,
+                    "swift_resources":statuses,"clang_runtime":"candidate" if runtimes else "preserve-baseline",
+                    "status":"transfer-inputs-only-not-device-tested","files":files}
+          (out/"transfer-manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
+          print("Prepared verified transfer files:",len(files))
           PY
-          (cd r5-transfer; zip -qry "$RUNNER_TEMP/Nyxian-V72-R5-Transfer.zip" .)
-          unzip -tq Nyxian-V72-R5-Transfer.zip
-          touch r5-transfer-complete
-
-      - name: Preserve transfer bundle and diagnostics privately
-        if: ${{ always() && !cancelled() }}
+          (cd transfer; zip -qry "$RUNNER_TEMP/Nyxian-V77-R1-Transfer.zip" .)
+          unzip -tq "$RUNNER_TEMP/Nyxian-V77-R1-Transfer.zip"
+          touch "$RUNNER_TEMP/v77-transfer-complete"
+      - name: Save transfer and diagnostics exclusively to private draft
+        if: always() && !cancelled()
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
         run: |
           set -euo pipefail
+          umask 077
           test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
-          dir="$RUNNER_TEMP/r5-private"
+          dir="$RUNNER_TEMP/v77-private-output"
           mkdir "$dir"
-          for n in restore-r2.log r5-collect.log; do
-            if [[ -s "$RUNNER_TEMP/$n" ]]; then cp "$RUNNER_TEMP/$n" "$dir/"; fi
+          for f in "$RUNNER_TEMP/private-v77/"*.log; do
+            if [[ -s "$f" ]]; then cp "$f" "$dir/"; fi
           done
           status=diagnostics-only
-          if [[ -f "$RUNNER_TEMP/r5-transfer-complete" ]]; then
-            mv "$RUNNER_TEMP/Nyxian-V72-R5-Transfer.zip" "$dir/"
+          if [[ -f "$RUNNER_TEMP/v77-transfer-complete" ]]; then
+            mv "$RUNNER_TEMP/Nyxian-V77-R1-Transfer.zip" "$dir/"
             status=transfer-ready
           fi
           cd "$dir"
           printf 'run_id=%s\nstatus=%s\n' "$GITHUB_RUN_ID" "$status" > result.txt
-          shasum -a 256 ./* > "$RUNNER_TEMP/r5-SHA256SUMS"
-          mv "$RUNNER_TEMP/r5-SHA256SUMS" SHA256SUMS
-          tag="native-transfer-v72-r5-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          shasum -a 256 ./* > "$RUNNER_TEMP/v77-SHA256SUMS"
+          mv "$RUNNER_TEMP/v77-SHA256SUMS" SHA256SUMS
+          shasum -a 256 -c SHA256SUMS >/dev/null
+          tag="native-transfer-v77-r1-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           gh release create "$tag" --repo "$BACKUP_REPOSITORY" --draft --target main \
-            --title "Nyxian R5 private transfer $tag" \
-            --notes "Matched R2/R4 resources for native source integration; $status. Not a device-ready release." \
-            ./* > "$RUNNER_TEMP/r5-release.txt"
+            --title "Nyxian V7.7 R1 private transfer $tag" \
+            --notes "Matched native framework and compiler resource inputs. Not device tested." ./* > "$RUNNER_TEMP/v77-release.log" 2>&1
           rid="$(gh api --paginate "repos/$BACKUP_REPOSITORY/releases" | jq -r --arg tag "$tag" '.[] | select(.draft == true and .tag_name == $tag) | .id')"
           [[ "$rid" =~ ^[0-9]+$ ]]
-          for file in ./*; do printf '%s\t%s\n' "${file#./}" "$(stat -f %z "$file")"; done | LC_ALL=C sort > "$RUNNER_TEMP/r5-expected.tsv"
-          gh api --paginate "repos/$BACKUP_REPOSITORY/releases/$rid/assets" | jq -r '.[] | select(.state == "uploaded") | [.name,.size] | @tsv' | LC_ALL=C sort > "$RUNNER_TEMP/r5-remote.tsv"
-          cmp "$RUNNER_TEMP/r5-expected.tsv" "$RUNNER_TEMP/r5-remote.tsv"
-          printf 'Private transfer draft: **%s** (%s).\n' "$tag" "$status" >> "$GITHUB_STEP_SUMMARY"
+          for f in ./*; do printf '%s\t%s\n' "${f#./}" "$(stat -f %z "$f")"; done | LC_ALL=C sort > "$RUNNER_TEMP/v77-expected.tsv"
+          gh api --paginate "repos/$BACKUP_REPOSITORY/releases/$rid/assets" | jq -r '.[] | select(.state == "uploaded") | [.name,.size] | @tsv' | LC_ALL=C sort > "$RUNNER_TEMP/v77-remote.tsv"
+          cmp -s "$RUNNER_TEMP/v77-expected.tsv" "$RUNNER_TEMP/v77-remote.tsv"
+          printf 'Private draft: **%s** (%s; asset sizes verified).\n' "$tag" "$status" >> "$GITHUB_STEP_SUMMARY"
