@@ -1,14 +1,14 @@
-name: V7.6 - Public runner, private modular framework integration
+name: V7.7 R3 - Private LTO framework integration
 on:
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: v76-public-framework-integration
+  group: v77-r3-lto-framework
   cancel-in-progress: false
 jobs:
   frameworks:
-    if: github.ref == 'refs/heads/v76-public-framework-integration'
+    if: github.ref == 'refs/heads/v77-r3-lto-framework'
     runs-on: xcode-27
     timeout-minutes: 90
     env:
@@ -31,7 +31,7 @@ jobs:
           test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
           mkdir "$RUNNER_TEMP/private-v76"
           gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$BACKUP_REPOSITORY/contents/Toolchain/Scripts/build-v76-modular-frameworks.sh?ref=3edc1e9134c80517dfb3449f97ef699ad8e27a57ae5d8a4b6a2bdd5d2bde50ce" \
+            "repos/$BACKUP_REPOSITORY/contents/Toolchain/Scripts/build-v76-modular-frameworks.sh?ref=1ddffe706f3d86dc1310b802309573955e2a79672e0014fad9bede8b1e39ada0" \
             > "$RUNNER_TEMP/private-v76/build.sh" 2> "$RUNNER_TEMP/private-v76/fetch-instructions.log"
           bash -n "$RUNNER_TEMP/private-v76/build.sh" 2>> "$RUNNER_TEMP/private-v76/fetch-instructions.log"
           echo "Pinned private build instructions retrieved."
@@ -61,7 +61,7 @@ jobs:
           fi
           echo "Modular compiler restored and verified."
 
-      - name: Prepare framework-only project
+      - name: Prepare framework-only project and hash-checked LTO patch
         shell: bash
         run: |
           set -euo pipefail
@@ -111,8 +111,8 @@ jobs:
             if [[ -s "$f" ]]; then cp "$f" "$dir/"; fi
           done
           status=diagnostics-only
-          candidate="$RUNNER_TEMP/Nyxian-V76-Modular-Frameworks.tar.gz"
-          if [[ -f "$RUNNER_TEMP/v76-package-complete" && -s "$candidate" ]]; then
+          candidate="$RUNNER_TEMP/Nyxian-V77-R3-LTO-Frameworks.tar.gz"
+          if [[ -f "$RUNNER_TEMP/v77-r3-package-complete" && -s "$candidate" ]]; then
             mv "$candidate" "$dir/"
             status=candidate
           fi
@@ -121,9 +121,9 @@ jobs:
           shasum -a 256 ./* > "$RUNNER_TEMP/private-v76-SHA256SUMS"
           mv "$RUNNER_TEMP/private-v76-SHA256SUMS" SHA256SUMS
           shasum -a 256 -c SHA256SUMS >/dev/null
-          tag="frameworks-v76-modular-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tag="frameworks-v77-r3-lto-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           gh release create "$tag" --repo "$BACKUP_REPOSITORY" --draft --target main \
-            --title "Nyxian V7.6 modular framework integration $tag" \
+            --title "Nyxian V7.7 R3 LTO framework integration $tag" \
             --notes "Private candidate or diagnostics. No public distribution. Device verification pending." \
             ./* > "$RUNNER_TEMP/private-v76-release.log" 2>&1
           rid="$(gh api --paginate "repos/$BACKUP_REPOSITORY/releases" | jq -r --arg tag "$tag" '.[] | select(.draft == true and .tag_name == $tag) | .id')"
