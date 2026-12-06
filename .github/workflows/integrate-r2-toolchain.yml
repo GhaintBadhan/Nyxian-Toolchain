@@ -1,134 +1,71 @@
-name: V7.7 R3 - Private LTO framework integration
+name: V7.7 R3 - Repair truncated framework transfer
 on:
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: v77-r3-lto-framework
+  group: v77-r3-transfer-repair
   cancel-in-progress: false
 jobs:
-  frameworks:
-    if: github.ref == 'refs/heads/v77-r3-lto-framework'
-    runs-on: xcode-27
-    timeout-minutes: 90
+  repair:
+    if: github.ref == 'refs/heads/v77-r3-transfer-repair'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       BACKUP_REPOSITORY: GhaintBadhan/Nyxian-Extended
+      GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
     steps:
-      - name: Verify runner and fetch pinned private build instructions
+      - name: Verify original private release and extract repair tail
         shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
-        run: |
-          set -euo pipefail
-          umask 077
-          test "$(uname -m)" = arm64
-          test "$(xcodebuild -version)" = "$(printf 'Xcode 27.1\nBuild version 27A9275')"
-          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.1
-          if [[ -z "$GH_TOKEN" ]]; then
-            echo "::error::NYXIAN_BACKUP_TOKEN is required."
-            exit 1
-          fi
-          test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
-          mkdir "$RUNNER_TEMP/private-v76"
-          gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$BACKUP_REPOSITORY/contents/Toolchain/Scripts/build-v76-modular-frameworks.sh?ref=1ddffe706f3d86dc1310b802309573955e2a79672e0014fad9bede8b1e39ada0" \
-            > "$RUNNER_TEMP/private-v76/build.sh" 2> "$RUNNER_TEMP/private-v76/fetch-instructions.log"
-          bash -n "$RUNNER_TEMP/private-v76/build.sh" 2>> "$RUNNER_TEMP/private-v76/fetch-instructions.log"
-          echo "Pinned private build instructions retrieved."
-
-      - name: Verify exact framework source
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
-          GIT_TERMINAL_PROMPT: "0"
-        run: |
-          set -euo pipefail
-          if ! bash "$RUNNER_TEMP/private-v76/build.sh" source > "$RUNNER_TEMP/private-v76/source.log" 2>&1; then
-            echo "::error::Private source verification failed; see private diagnostics."
-            exit 1
-          fi
-          echo "Framework source verified."
-
-      - name: Restore verified modular compiler
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.LLVM_TOOLCHAIN_READ_TOKEN || secrets.NYXIAN_BACKUP_TOKEN }}
-        run: |
-          set -euo pipefail
-          if ! bash "$RUNNER_TEMP/private-v76/build.sh" restore > "$RUNNER_TEMP/private-v76/restore.log" 2>&1; then
-            echo "::error::Compiler restoration failed. Check private diagnostics and cross-repository Actions read permission."
-            exit 1
-          fi
-          echo "Modular compiler restored and verified."
-
-      - name: Prepare framework-only project and hash-checked LTO patch
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! bash "$RUNNER_TEMP/private-v76/build.sh" stage > "$RUNNER_TEMP/private-v76/stage.log" 2>&1; then
-            echo "::error::Framework staging failed; see private diagnostics."
-            exit 1
-          fi
-          echo "Framework-only project staged."
-
-      - name: Build two compiler frameworks (no LLVM or Swift source compilation)
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! bash "$RUNNER_TEMP/private-v76/build.sh" build > "$RUNNER_TEMP/private-v76/build.log" 2>&1; then
-            echo "::error::Framework build failed; see private diagnostics."
-            exit 1
-          fi
-          echo "Both framework targets built."
-
-      - name: Verify candidate and package privately
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! bash "$RUNNER_TEMP/private-v76/build.sh" validate > "$RUNNER_TEMP/private-v76/validate.log" 2>&1; then
-            echo "::error::Framework validation failed; see private diagnostics."
-            exit 1
-          fi
-          if ! bash "$RUNNER_TEMP/private-v76/build.sh" package > "$RUNNER_TEMP/private-v76/package.log" 2>&1; then
-            echo "::error::Framework packaging failed; see private diagnostics."
-            exit 1
-          fi
-          echo "Candidate packaged; device tests still required."
-
-      - name: Preserve candidate and diagnostics in private draft only
-        if: always() && !cancelled()
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
         run: |
           set -euo pipefail
           umask 077
           test -n "$GH_TOKEN"
           test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
-          dir="$RUNNER_TEMP/private-v76-output"
-          mkdir "$dir"
-          for f in "$RUNNER_TEMP/private-v76/"*.log "$RUNNER_TEMP/framework-build.log" "$RUNNER_TEMP/framework-output/"*.txt; do
-            if [[ -s "$f" ]]; then cp "$f" "$dir/"; fi
-          done
-          status=diagnostics-only
-          candidate="$RUNNER_TEMP/Nyxian-V77-R3-LTO-Frameworks.tar.gz"
-          if [[ -f "$RUNNER_TEMP/v77-r3-package-complete" && -s "$candidate" ]]; then
-            mv "$candidate" "$dir/"
-            status=candidate
-          fi
-          cd "$dir"
-          printf 'run_id=%s\nworkflow_commit=%s\nstatus=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$status" > result.txt
-          shasum -a 256 ./* > "$RUNNER_TEMP/private-v76-SHA256SUMS"
-          mv "$RUNNER_TEMP/private-v76-SHA256SUMS" SHA256SUMS
-          shasum -a 256 -c SHA256SUMS >/dev/null
-          tag="frameworks-v77-r3-lto-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh api "repos/$BACKUP_REPOSITORY/releases/471368370" | jq -e '.draft == true and .tag_name == "frameworks-v77-r3-lto-47676094099-1"' >/dev/null
+          gh api "repos/$BACKUP_REPOSITORY/releases/assets/841778066" | jq -e '.name == "Nyxian-V77-R3-LTO-Frameworks.tar.gz" and .state == "uploaded" and .size == 55687916 and .digest == "sha256:2564593c674c2198b3281898a9f007cb81fd2abdf99ad20a636ee804a60b79d9"' >/dev/null
+          mkdir "$RUNNER_TEMP/repair"
+          cd "$RUNNER_TEMP/repair"
+          gh api -H 'Accept: application/octet-stream' "repos/$BACKUP_REPOSITORY/releases/assets/841778066" > original.tar.gz
+          printf '%s\n' '2564593c674c2198b3281898a9f007cb81fd2abdf99ad20a636ee804a60b79d9  original.tar.gz' | sha256sum -c
+          gzip -t original.tar.gz
+          tar -tzf original.tar.gz > /dev/null
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          raw = Path("original.tar.gz").read_bytes()
+          offset = 55000000
+          prefix, tail = raw[:offset], raw[offset:]
+          assert len(raw) == 55687916 and len(tail) == 687916
+          assert hashlib.sha256(prefix).hexdigest() == "8d60e0858ae951f0e2e3c2cc92120d6542e2c6713757260f251d798023fd96d6", "Uploaded prefix does not match original release"
+          name = "V77-R3-Repair-Tail.bin"
+          Path(name).write_bytes(tail)
+          Path("repair-manifest.json").write_text(json.dumps({
+              "original_asset_id": 841778066,
+              "original_size": len(raw),
+              "original_sha256": hashlib.sha256(raw).hexdigest(),
+              "prefix_size": offset,
+              "prefix_sha256": hashlib.sha256(prefix).hexdigest(),
+              "tail_size": len(tail),
+              "tail_sha256": hashlib.sha256(tail).hexdigest(),
+              "tail_name": name
+          }, indent=2) + "\n")
+          print("Original archive and uploaded prefix match. Repair tail prepared.")
+          PY
+      - name: Save only repair bytes to separate private draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
+          cd "$RUNNER_TEMP/repair"
+          sha256sum V77-R3-Repair-Tail.bin repair-manifest.json > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          tag="v77-r3-repair-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           gh release create "$tag" --repo "$BACKUP_REPOSITORY" --draft --target main \
-            --title "Nyxian V7.7 R3 LTO framework integration $tag" \
-            --notes "Private candidate or diagnostics. No public distribution. Device verification pending." \
-            ./* > "$RUNNER_TEMP/private-v76-release.log" 2>&1
+            --title "V7.7 R3 transfer repair $tag" \
+            --notes "Final 687916 bytes of exact verified original framework archive, for transfer repair only. No rebuild." \
+            V77-R3-Repair-Tail.bin repair-manifest.json SHA256SUMS > "$RUNNER_TEMP/repair-release.log" 2>&1
           rid="$(gh api --paginate "repos/$BACKUP_REPOSITORY/releases" | jq -r --arg tag "$tag" '.[] | select(.draft == true and .tag_name == $tag) | .id')"
           [[ "$rid" =~ ^[0-9]+$ ]]
-          for f in ./*; do printf '%s\t%s\n' "${f#./}" "$(stat -f %z "$f")"; done | LC_ALL=C sort > "$RUNNER_TEMP/private-v76-expected.tsv"
-          gh api --paginate "repos/$BACKUP_REPOSITORY/releases/$rid/assets" | jq -r '.[] | select(.state == "uploaded") | [.name,.size] | @tsv' | LC_ALL=C sort > "$RUNNER_TEMP/private-v76-remote.tsv"
-          cmp -s "$RUNNER_TEMP/private-v76-expected.tsv" "$RUNNER_TEMP/private-v76-remote.tsv"
-          printf 'Private draft: **%s** (%s; asset sizes verified).\n' "$tag" "$status" >> "$GITHUB_STEP_SUMMARY"
+          gh api "repos/$BACKUP_REPOSITORY/releases/$rid/assets" | jq -e --arg digest "sha256:$(sha256sum V77-R3-Repair-Tail.bin | cut -d' ' -f1)" 'any(.[]; .name == "V77-R3-Repair-Tail.bin" and .size == 687916 and .state == "uploaded" and .digest == $digest)' >/dev/null
+          printf 'Private repair draft: **%s**\n\nUpload only V77-R3-Repair-Tail.bin (687916 bytes).\n' "$tag" >> "$GITHUB_STEP_SUMMARY"
