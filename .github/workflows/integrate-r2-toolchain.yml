@@ -1,295 +1,134 @@
-name: V7.2 R4 — Public runner, private framework integration
-
+name: V7.6 - Public runner, private modular framework integration
 on:
   workflow_dispatch:
-    inputs:
-      mode:
-        description: Validate the saved toolchain only, or build both native frameworks
-        type: choice
-        options: [build, verify-only]
-        default: build
-
 permissions:
   contents: read
-
 concurrency:
-  group: compiler-modernization-v72
+  group: v76-public-framework-integration
   cancel-in-progress: false
-
 jobs:
   frameworks:
+    if: github.ref == 'refs/heads/v76-public-framework-integration'
     runs-on: xcode-27
     timeout-minutes: 90
     env:
       BACKUP_REPOSITORY: GhaintBadhan/Nyxian-Extended
     steps:
-      - name: Verify public runner and known R2 environment
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/main
-          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = false
-          test "$(uname -m)" = arm64
-          test "$(xcodebuild -version)" = "$(printf 'Xcode 27.1\nBuild version 27A9275')"
-          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.1
-          df -h "$RUNNER_TEMP"
-
-      - name: Restore only verified R2 binaries (no compiler rebuild)
+      - name: Verify runner and fetch pinned private build instructions
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
         run: |
           set -euo pipefail
-          exec 3>&1
-          exec > "$RUNNER_TEMP/restore-r2.log" 2>&1
-          trap 'rc=$?; printf "Private integration step exit status: %s\\n" "$rc" >&3' EXIT
-          test -n "$GH_TOKEN" || { echo "::error::NYXIAN_BACKUP_TOKEN is required."; exit 1; }
+          umask 077
+          test "$(uname -m)" = arm64
+          test "$(xcodebuild -version)" = "$(printf 'Xcode 27.1\nBuild version 27A9275')"
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.1
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::NYXIAN_BACKUP_TOKEN is required."
+            exit 1
+          fi
           test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
-          dir="$RUNNER_TEMP/backup"
-          mkdir -p "$dir" "$RUNNER_TEMP/r2"
-          cd "$dir"
-          rid=469868170
-          gh api "repos/$BACKUP_REPOSITORY/releases/$rid" | jq -e '.draft == true and .tag_name == "toolchain-v72-47426042211-1"' >/dev/null
-          gh api "repos/$BACKUP_REPOSITORY/releases/$rid/assets?per_page=100" | jq -r '.[] | select(.state == "uploaded") | [.id,.name,.size] | @tsv' | LC_ALL=C sort > remote.tsv
-          printf '%s\n' $'834518081\tprovenance.txt\t3950' $'834518082\tcompatibility.txt\t442' $'834518083\tSHA256SUMS\t257' $'834518086\ttoolchain.tar.gz.part-aaa\t1110282240' | LC_ALL=C sort > expected.tsv
-          cmp remote.tsv expected.tsv
-          while IFS=$'\t' read -r id name size; do
-            gh api -H 'Accept: application/octet-stream' "repos/$BACKUP_REPOSITORY/releases/assets/$id" > "$name"
-            test "$(stat -f %z "$name")" = "$size"
-          done < expected.tsv
-          python3 - <<'PY'
-          import pathlib, re
-          p = pathlib.Path(".")
-          lines = (p / "SHA256SUMS").read_text().splitlines()
-          matches = [re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9._-]+)", s) for s in lines]
-          assert len(matches) == 3 and all(matches)
-          assert {m[2] for m in matches} == {"compatibility.txt", "provenance.txt", "toolchain.tar.gz.part-aaa"}
-          c = (p / "compatibility.txt").read_text().splitlines()
-          for value in ("compiler_profile=ios-native-swift-6.4.2-v72",
-                        "swift_source=swift-6.4.2-RELEASE", "ios_sdk=27.1", "runner_arch=arm64",
-                        "swift_commit=83eb12448e4323abbf81b0153dced2faff02d22f",
-                        "llvm_commit=fb5f84d903a3b4e7aea15cd5666598a46f56c833"):
-              assert value in c, value
-          assert "run_id=47426042211" in (p / "provenance.txt").read_text().splitlines()
-          PY
-          shasum -a 256 -c SHA256SUMS
-          python3 - "$RUNNER_TEMP/r2" <<'PY'
-          import pathlib, sys, tarfile
-          dest = pathlib.Path(sys.argv[1])
-          prefixes = ("Frameworks/CoreCompiler/CoreCompilerSupportLibs", "LLVM-On-iOS/SwiftToolchain.zip")
-          with tarfile.open("toolchain.tar.gz.part-aaa", "r:gz") as t:
-              members = t.getmembers()
-              for m in members:
-                  p = pathlib.PurePosixPath(m.name)
-                  assert not p.is_absolute() and ".." not in p.parts
-                  assert any(m.name == a or m.name.startswith(a + "/") for a in prefixes), m.name
-                  assert m.isfile() or m.isdir() or m.issym() or m.islnk(), m.name
-              t.extractall(dest, filter="data")
-          PY
-          root="$RUNNER_TEMP/r2"
-          archive="$(find "$root/Frameworks/CoreCompiler/CoreCompilerSupportLibs/LLVM.xcframework" -name llvm.a -type f)"
-          test -f "$archive"
-          xcrun lipo -verify_arch arm64 "$archive"
-          xcrun nm -gUj "$archive" > "$RUNNER_TEMP/r2-symbols.txt"
-          for symbol in cmark_iter_free cmark_iter_get_node cmark_iter_new cmark_iter_next cmark_node_free cmark_node_get_attributes cmark_node_get_fence_info cmark_node_get_heading_level cmark_node_get_list_type cmark_node_get_literal cmark_node_get_title cmark_node_get_type cmark_node_get_url cmark_parse_document; do
-            grep -Fxq "_$symbol" "$RUNNER_TEMP/r2-symbols.txt"
-          done
-          unzip -tq "$root/LLVM-On-iOS/SwiftToolchain.zip"
-          mkdir "$RUNNER_TEMP/toolchain-probe"
-          for tool in swiftc swift-frontend clang; do
-            unzip -p "$root/LLVM-On-iOS/SwiftToolchain.zip" "SwiftToolchain/usr/bin/$tool" > "$RUNNER_TEMP/toolchain-probe/$tool"
-            xcrun lipo -verify_arch arm64 "$RUNNER_TEMP/toolchain-probe/$tool"
-            xcrun vtool -show-build "$RUNNER_TEMP/toolchain-probe/$tool" | tee "$RUNNER_TEMP/toolchain-probe/$tool.platform"
-            grep -Eq '^[[:space:]]*platform[[:space:]]+IOS[[:space:]]*$' "$RUNNER_TEMP/toolchain-probe/$tool.platform"
-          done
-          rm -rf "$RUNNER_TEMP/toolchain-probe"
-          rm -f toolchain.tar.gz.part-aaa
-          echo "R2 backup verified without invoking LLVM or Swift compilation." >> "$GITHUB_STEP_SUMMARY"
+          mkdir "$RUNNER_TEMP/private-v76"
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$BACKUP_REPOSITORY/contents/Toolchain/Scripts/build-v76-modular-frameworks.sh?ref=3edc1e9134c80517dfb3449f97ef699ad8e27a57ae5d8a4b6a2bdd5d2bde50ce" \
+            > "$RUNNER_TEMP/private-v76/build.sh" 2> "$RUNNER_TEMP/private-v76/fetch-instructions.log"
+          bash -n "$RUNNER_TEMP/private-v76/build.sh" 2>> "$RUNNER_TEMP/private-v76/fetch-instructions.log"
+          echo "Pinned private build instructions retrieved."
 
-      - name: Fetch pinned native development snapshot and legacy Xcode configuration
-        if: ${{ inputs.mode == 'build' }}
+      - name: Verify exact framework source
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
           GIT_TERMINAL_PROMPT: "0"
         run: |
           set -euo pipefail
-          exec 3>&1
-          exec > "$RUNNER_TEMP/fetch-native.log" 2>&1
-          trap 'rc=$?; printf "Private integration step exit status: %s\\n" "$rc" >&3' EXIT
-          native=19d582090af0070a6090a27bee14f1a27cc24fc5a78da6bed4b4c13ef99108cd
-          legacy=e70c56c32f54a9c53a30d7c3b1ec3f55da9a9ed1
-          git init --object-format=sha256 "$RUNNER_TEMP/native"
-          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::$auth" >&3
-          git -C "$RUNNER_TEMP/native" -c "http.$GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $auth" \
-            fetch --no-tags "$GITHUB_SERVER_URL/$BACKUP_REPOSITORY.git" '+refs/heads/development:refs/remotes/origin/development'
-          git -C "$RUNNER_TEMP/native" merge-base --is-ancestor "$native" refs/remotes/origin/development
-          git -C "$RUNNER_TEMP/native" checkout --detach "$native"
-          test "$(git -C "$RUNNER_TEMP/native" rev-parse HEAD)" = "$native"
-          unset auth GH_TOKEN
-          git init --object-format=sha1 "$RUNNER_TEMP/legacy"
-          git -C "$RUNNER_TEMP/legacy" remote add origin https://github.com/GhaintBadhan/Nyxian_Extended.git
-          git -C "$RUNNER_TEMP/legacy" fetch --no-tags --depth=1 origin "$legacy"
-          git -C "$RUNNER_TEMP/legacy" checkout --detach FETCH_HEAD
-          test "$(git -C "$RUNNER_TEMP/legacy" rev-parse HEAD)" = "$legacy"
-          cd "$RUNNER_TEMP/legacy"
-          git submodule update --init --depth=1
-          test "$(git -C LLVM-On-iOS rev-parse HEAD)" = 5c2e215abf1f82fd3cfabba89d45b72e0b6bd8b9
-      - name: Audit native snapshot and stage framework sources
-        if: ${{ inputs.mode == 'build' }}
+          if ! bash "$RUNNER_TEMP/private-v76/build.sh" source > "$RUNNER_TEMP/private-v76/source.log" 2>&1; then
+            echo "::error::Private source verification failed; see private diagnostics."
+            exit 1
+          fi
+          echo "Framework source verified."
+
+      - name: Restore verified modular compiler
         shell: bash
         env:
-          APPLY_FIXES: 'true'
+          GH_TOKEN: ${{ secrets.LLVM_TOOLCHAIN_READ_TOKEN || secrets.NYXIAN_BACKUP_TOKEN }}
         run: |
           set -euo pipefail
-          exec 3>&1
-          exec > "$RUNNER_TEMP/stage-native.log" 2>&1
-          trap 'rc=$?; printf "Private integration step exit status: %s\\n" "$rc" >&3' EXIT
-          cd "$RUNNER_TEMP/native"
-          python3 - <<'PY'
-          import pathlib, hashlib, json
-          root = pathlib.Path(".")
-          m = json.loads((root / "migration-manifest.json").read_text())["development"]["files"]
-          assert len(m) == 577
-          for name, digest in m.items():
-              assert hashlib.sha256((root / name).read_bytes()).hexdigest() == digest, name
-          print("All 577 migrated development files match the original archive.")
-          PY
-          patch=Toolchain/Patches/SHV650-Compiler-Frameworks-SourceOnly.patch
-          if [[ "$APPLY_FIXES" = true ]]; then
-            git apply --check "$patch"
-            git apply "$patch"
+          if ! bash "$RUNNER_TEMP/private-v76/build.sh" restore > "$RUNNER_TEMP/private-v76/restore.log" 2>&1; then
+            echo "::error::Compiler restoration failed. Check private diagnostics and cross-repository Actions read permission."
+            exit 1
           fi
-          python3 - <<'PY'
-          import os, pathlib, shutil
-          root = pathlib.Path(os.environ["RUNNER_TEMP"])
-          for name in ("CoreCompiler", "MobileDevelopmentKit"):
-              src = root / "native/Nyxian/Source/Frameworks" / name
-              dst = root / "legacy/Frameworks" / name
-              ext = {".h", ".c", ".cc", ".cpp", ".m", ".mm", ".swift", ".hpp"}
-              src_files = {p.relative_to(src) for p in src.rglob("*") if p.is_file() and p.suffix in ext}
-              old_files = {p.relative_to(dst) for p in dst.rglob("*") if p.is_file() and p.suffix in ext and "CoreCompilerSupportLibs" not in p.parts}
-              assert src_files == old_files, (name, sorted(src_files-old_files), sorted(old_files-src_files))
-              for rel in src_files:
-                  shutil.copy2(src / rel, dst / rel)
-              print(name, len(src_files), "source files staged")
-          PY
-      - name: Stage matched R2 headers, static archive and compiler dylibs
-        if: ${{ inputs.mode == 'build' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          exec 3>&1
-          exec > "$RUNNER_TEMP/stage-r2.log" 2>&1
-          trap 'rc=$?; printf "Private integration step exit status: %s\\n" "$rc" >&3' EXIT
-          legacy="$RUNNER_TEMP/legacy"
-          root="$RUNNER_TEMP/r2"
-          support=Frameworks/CoreCompiler/CoreCompilerSupportLibs
-          test -f "$root/$support/LLVM.xcframework/Info.plist"
-          rm -rf "$legacy/$support"
-          ditto "$root/$support" "$legacy/$support"
-          cp "$root/LLVM-On-iOS/SwiftToolchain.zip" "$legacy/LLVM-On-iOS/SwiftToolchain.zip"
-          # Audit the exact matched support libraries, not the old embedded set.
-          find "$legacy/$support" -maxdepth 1 -name '*.dylib' -type f | while IFS= read -r binary; do
-            xcrun lipo -verify_arch arm64 "$binary"
-            xcrun vtool -show-build "$binary" | grep -Eq '^[[:space:]]*platform[[:space:]]+IOS[[:space:]]*$'
-          done
+          echo "Modular compiler restored and verified."
 
-      - name: Relink CoreCompiler and MobileDevelopmentKit only
-        if: ${{ inputs.mode == 'build' }}
+      - name: Prepare framework-only project
         shell: bash
         run: |
           set -euo pipefail
-          exec 3>&1
-          exec > "$RUNNER_TEMP/framework-build.log" 2>&1
-          trap 'rc=$?; printf "Private integration step exit status: %s\\n" "$rc" >&3' EXIT
-          cd "$RUNNER_TEMP/legacy"
-          xcodebuild -project Nyxian.xcodeproj -target CoreCompiler -target MobileDevelopmentKit \
-            -configuration Release -sdk iphoneos \
-            SYMROOT="$RUNNER_TEMP/products" OBJROOT="$RUNNER_TEMP/objects" \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
-            -disableAutomaticPackageResolution build
-      - name: Validate and package matched R4 framework candidates
-        if: ${{ inputs.mode == 'build' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          exec 3>&1
-          exec > "$RUNNER_TEMP/package-r4.log" 2>&1
-          trap 'rc=$?; printf "Private integration step exit status: %s\\n" "$rc" >&3' EXIT
-          out="$RUNNER_TEMP/framework-output"
-          mkdir -p "$out"
-          products="$RUNNER_TEMP/products/Release-iphoneos"
-          for name in CoreCompiler MobileDevelopmentKit; do
-            framework="$products/$name.framework"
-            binary="$framework/$name"
-            test -s "$binary"
-            test -d "$framework/Headers"
-            test -d "$framework/Modules"
-            xcrun lipo -verify_arch arm64 "$binary"
-            xcrun vtool -show-build "$binary" | tee "$out/$name-platform.txt"
-            grep -Eq '^[[:space:]]*platform[[:space:]]+IOS[[:space:]]*$' "$out/$name-platform.txt"
-            xcrun otool -L "$binary" > "$out/$name-dependencies.txt"
-            xcrun nm -gUj "$binary" | LC_ALL=C sort -u > "$out/$name-exports.txt"
-            ditto "$framework" "$out/$name.framework"
-          done
-          grep -Fxq '_CCDependencyScannerCreate' "$out/CoreCompiler-exports.txt"
-          grep -Fxq '_CCSwiftCompilerJobExecute' "$out/CoreCompiler-exports.txt"
-          grep -Fxq '_OBJC_CLASS_$_MDKDriver' "$out/MobileDevelopmentKit-exports.txt"
-          support="$RUNNER_TEMP/r2/Frameworks/CoreCompiler/CoreCompilerSupportLibs"
-          mkdir -p "$out/CoreCompilerSupportLibs"
-          for file in "$support"/*.dylib; do
-            test -s "$file"
-            cp "$file" "$out/CoreCompilerSupportLibs/"
-          done
-          cp "$RUNNER_TEMP/backup/compatibility.txt" "$out/"
-          cp "$RUNNER_TEMP/backup/provenance.txt" "$out/r2-provenance.txt"
-          printf 'native_source=%s\nlegacy_project=%s\ncompiler_backup=%s\nstatus=unsigned-framework-candidate\n' \
-            19d582090af0070a6090a27bee14f1a27cc24fc5a78da6bed4b4c13ef99108cd \
-            e70c56c32f54a9c53a30d7c3b1ec3f55da9a9ed1 toolchain-v72-47426042211-1 > "$out/provenance.txt"
-          (cd "$out"; find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort > "$RUNNER_TEMP/framework-SHA256SUMS"; mv "$RUNNER_TEMP/framework-SHA256SUMS" SHA256SUMS)
-          tar -czf "$RUNNER_TEMP/Nyxian-V72-R4-framework-candidates.tar.gz" -C "$out" .
-          touch "$RUNNER_TEMP/r4-package-complete"
-          echo "Framework candidate generated; full ABI/dependency migration and native source export still required." >> "$GITHUB_STEP_SUMMARY"
+          if ! bash "$RUNNER_TEMP/private-v76/build.sh" stage > "$RUNNER_TEMP/private-v76/stage.log" 2>&1; then
+            echo "::error::Framework staging failed; see private diagnostics."
+            exit 1
+          fi
+          echo "Framework-only project staged."
 
-      - name: Preserve framework candidates and diagnostics in private draft
-        if: ${{ always() && !cancelled() }}
+      - name: Build two compiler frameworks (no LLVM or Swift source compilation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! bash "$RUNNER_TEMP/private-v76/build.sh" build > "$RUNNER_TEMP/private-v76/build.log" 2>&1; then
+            echo "::error::Framework build failed; see private diagnostics."
+            exit 1
+          fi
+          echo "Both framework targets built."
+
+      - name: Verify candidate and package privately
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! bash "$RUNNER_TEMP/private-v76/build.sh" validate > "$RUNNER_TEMP/private-v76/validate.log" 2>&1; then
+            echo "::error::Framework validation failed; see private diagnostics."
+            exit 1
+          fi
+          if ! bash "$RUNNER_TEMP/private-v76/build.sh" package > "$RUNNER_TEMP/private-v76/package.log" 2>&1; then
+            echo "::error::Framework packaging failed; see private diagnostics."
+            exit 1
+          fi
+          echo "Candidate packaged; device tests still required."
+
+      - name: Preserve candidate and diagnostics in private draft only
+        if: always() && !cancelled()
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
         run: |
           set -euo pipefail
+          umask 077
           test -n "$GH_TOKEN"
           test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
-          dir="$RUNNER_TEMP/private-integration"
-          mkdir -p "$dir"
-          for name in restore-r2.log fetch-native.log stage-native.log stage-r2.log framework-build.log package-r4.log; do
-            if [[ -s "$RUNNER_TEMP/$name" ]]; then cp "$RUNNER_TEMP/$name" "$dir/"; fi
+          dir="$RUNNER_TEMP/private-v76-output"
+          mkdir "$dir"
+          for f in "$RUNNER_TEMP/private-v76/"*.log "$RUNNER_TEMP/framework-build.log" "$RUNNER_TEMP/framework-output/"*.txt; do
+            if [[ -s "$f" ]]; then cp "$f" "$dir/"; fi
           done
-          candidate="$RUNNER_TEMP/Nyxian-V72-R4-framework-candidates.tar.gz"
-          if [[ -s "$candidate" && -f "$RUNNER_TEMP/r4-package-complete" ]]; then
+          status=diagnostics-only
+          candidate="$RUNNER_TEMP/Nyxian-V76-Modular-Frameworks.tar.gz"
+          if [[ -f "$RUNNER_TEMP/v76-package-complete" && -s "$candidate" ]]; then
             mv "$candidate" "$dir/"
             status=candidate
-          else
-            status=diagnostics-only
           fi
           cd "$dir"
-          printf 'run_id=%s\nautomation_commit=%s\nstatus=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$status" > result.txt
-          shasum -a 256 ./* > "$RUNNER_TEMP/r4-SHA256SUMS"
-          mv "$RUNNER_TEMP/r4-SHA256SUMS" SHA256SUMS
+          printf 'run_id=%s\nworkflow_commit=%s\nstatus=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$status" > result.txt
+          shasum -a 256 ./* > "$RUNNER_TEMP/private-v76-SHA256SUMS"
+          mv "$RUNNER_TEMP/private-v76-SHA256SUMS" SHA256SUMS
           shasum -a 256 -c SHA256SUMS >/dev/null
-          tag="frameworks-v72-r4-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tag="frameworks-v76-modular-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           gh release create "$tag" --repo "$BACKUP_REPOSITORY" --draft --target main \
-            --title "Nyxian R4 framework integration $tag" \
-            --notes "Private build outputs and diagnostics; $status. No public distribution. Device and ABI verification still required." \
-            ./* > "$RUNNER_TEMP/private-release-result.txt"
+            --title "Nyxian V7.6 modular framework integration $tag" \
+            --notes "Private candidate or diagnostics. No public distribution. Device verification pending." \
+            ./* > "$RUNNER_TEMP/private-v76-release.log" 2>&1
           rid="$(gh api --paginate "repos/$BACKUP_REPOSITORY/releases" | jq -r --arg tag "$tag" '.[] | select(.draft == true and .tag_name == $tag) | .id')"
           [[ "$rid" =~ ^[0-9]+$ ]]
-          for file in ./*; do printf '%s\t%s\n' "${file#./}" "$(stat -f %z "$file")"; done | LC_ALL=C sort > "$RUNNER_TEMP/r4-expected.tsv"
-          gh api --paginate "repos/$BACKUP_REPOSITORY/releases/$rid/assets" | jq -r '.[] | select(.state == "uploaded") | [.name,.size] | @tsv' | LC_ALL=C sort > "$RUNNER_TEMP/r4-remote.tsv"
-          cmp "$RUNNER_TEMP/r4-expected.tsv" "$RUNNER_TEMP/r4-remote.tsv"
-          printf 'Private integration draft: **%s** (%s; asset sizes verified).\n' "$tag" "$status" >> "$GITHUB_STEP_SUMMARY"
+          for f in ./*; do printf '%s\t%s\n' "${f#./}" "$(stat -f %z "$f")"; done | LC_ALL=C sort > "$RUNNER_TEMP/private-v76-expected.tsv"
+          gh api --paginate "repos/$BACKUP_REPOSITORY/releases/$rid/assets" | jq -r '.[] | select(.state == "uploaded") | [.name,.size] | @tsv' | LC_ALL=C sort > "$RUNNER_TEMP/private-v76-remote.tsv"
+          cmp -s "$RUNNER_TEMP/private-v76-expected.tsv" "$RUNNER_TEMP/private-v76-remote.tsv"
+          printf 'Private draft: **%s** (%s; asset sizes verified).\n' "$tag" "$status" >> "$GITHUB_STEP_SUMMARY"
