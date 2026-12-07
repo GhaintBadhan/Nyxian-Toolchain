@@ -1,0 +1,60 @@
+name: Back up verified modular compiler
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: backup-modular-compiler
+  cancel-in-progress: false
+jobs:
+  backup:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      SOURCE_REPO: GhaintBadhan/LLVM-On-iOS_Extended
+      PRIVATE_REPO: GhaintBadhan/Nyxian-Extended
+      LLVM_READ: ${{ secrets.LLVM_TOOLCHAIN_READ_TOKEN || secrets.NYXIAN_BACKUP_TOKEN }}
+      PRIVATE_WRITE: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
+    steps:
+      - name: Verify and preserve the exact successful producer artifact ZIPs
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$LLVM_READ"
+          test -n "$PRIVATE_WRITE"
+          test "$(GH_TOKEN="$PRIVATE_WRITE" gh api "repos/$PRIVATE_REPO" --jq .private)" = true
+          dir="$RUNNER_TEMP/modular-backup"
+          mkdir "$dir"
+          cd "$dir"
+          cat > SHA256SUMS <<'EOF'
+          6edf75f9360b2a43f3ddccf6806ec836ebaa0f95387f9e808f8da34302742196  15977225899.zip
+          4e966bc4ad850accfa1d4aa0d22b511cfab9d476eb5ea73acaf82a22fc14775d  15976528975.zip
+          EOF
+          for item in '15977225899 971256667' '15976528975 19346'; do
+            read -r id size <<< "$item"
+            GH_TOKEN="$LLVM_READ" gh api "repos/$SOURCE_REPO/actions/runs/47623702334/artifacts" \
+              | jq -e --argjson id "$id" --argjson size "$size" '.artifacts | any(.id == $id and .size_in_bytes == $size and .expired == false)' >/dev/null
+            GH_TOKEN="$LLVM_READ" gh api "repos/$SOURCE_REPO/actions/artifacts/$id/zip" > "$id.zip"
+            test "$(stat -c %s "$id.zip")" = "$size"
+          done
+          sha256sum -c SHA256SUMS
+          unzip -tq 15977225899.zip >/dev/null
+          unzip -tq 15976528975.zip >/dev/null
+          printf '%s\n' "source_repo=$SOURCE_REPO" 'source_run=47623702334' "backup_run=$GITHUB_RUN_ID" 'status=exact-original-artifact-zips' > provenance.txt
+          tag="modular-compiler-baseline-47623702334-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          GH_TOKEN="$PRIVATE_WRITE" gh release create "$tag" --repo "$PRIVATE_REPO" --draft --target main \
+            --title "Verified modular compiler baseline $tag" \
+            --notes "Exact original artifact ZIPs used by the device-tested R3 framework build. Private backup; do not publish." \
+            15977225899.zip 15976528975.zip SHA256SUMS provenance.txt >/dev/null
+          rid="$(GH_TOKEN="$PRIVATE_WRITE" gh api --paginate "repos/$PRIVATE_REPO/releases" | jq -r --arg tag "$tag" '.[] | select(.draft == true and .tag_name == $tag) | .id')"
+          [[ "$rid" =~ ^[0-9]+$ ]]
+          GH_TOKEN="$PRIVATE_WRITE" gh api "repos/$PRIVATE_REPO/releases/$rid/assets" > remote.json
+          for f in 15977225899.zip 15976528975.zip SHA256SUMS provenance.txt; do
+            hash="$(sha256sum "$f" | cut -d' ' -f1)"
+            size="$(stat -c %s "$f")"
+            jq -e --arg name "$f" --arg digest "sha256:$hash" --argjson size "$size" \
+              'any(.[]; .name == $name and .state == "uploaded" and .size == $size and .digest == $digest)' remote.json >/dev/null
+          done
+          printf 'Private durable backup: **%s**. All four asset digests and sizes verified.\n' "$tag" >> "$GITHUB_STEP_SUMMARY"
