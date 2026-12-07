@@ -1,0 +1,72 @@
+name: Verify permanent compiler restore
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: verify-permanent-compiler-restore
+  cancel-in-progress: false
+jobs:
+  frameworks:
+    if: github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      BACKUP_REPOSITORY: GhaintBadhan/Nyxian-Extended
+      R3_PRIVATE_REF: 41cd0ac54038a8ac14bc03a8ac4f88e0116f51581cabc5035dc79dd43701edee
+    steps:
+      - name: Verify runner and fetch pinned private build instructions
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(uname -m)" = arm64
+          test "$(xcodebuild -version)" = "$(printf 'Xcode 27.1\nBuild version 27A9275')"
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.1
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::NYXIAN_BACKUP_TOKEN is required."
+            exit 1
+          fi
+          test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
+          mkdir "$RUNNER_TEMP/private-v78-r3"
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$BACKUP_REPOSITORY/contents/Toolchain/Scripts/build-frameworks.sh?ref=41cd0ac54038a8ac14bc03a8ac4f88e0116f51581cabc5035dc79dd43701edee" \
+            > "$RUNNER_TEMP/private-v78-r3/build.sh" 2> "$RUNNER_TEMP/private-v78-r3/fetch-instructions.log"
+          bash -n "$RUNNER_TEMP/private-v78-r3/build.sh" 2>> "$RUNNER_TEMP/private-v78-r3/fetch-instructions.log"
+          echo "Pinned private build instructions retrieved."
+
+      - name: Verify exact framework source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          if ! bash "$RUNNER_TEMP/private-v78-r3/build.sh" source > "$RUNNER_TEMP/private-v78-r3/source.log" 2>&1; then
+            echo "::error::Private source verification failed; see private diagnostics."
+            exit 1
+          fi
+          echo "Framework source verified."
+
+      - name: Restore verified modular compiler
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! bash "$RUNNER_TEMP/private-v78-r3/build.sh" restore > "$RUNNER_TEMP/private-v78-r3/restore.log" 2>&1; then
+            echo "::error::Compiler restoration failed. Check private release access and diagnostics."
+            exit 1
+          fi
+          echo "Modular compiler restored and verified."
+
+      - name: Confirm restored compiler resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/toolchain/verified/LLVM.xcframework/Info.plist"
+          test -s "$RUNNER_TEMP/toolchain/verified/SwiftToolchain.zip"
+          test "$(find "$RUNNER_TEMP/toolchain/verified/CoreCompilerSupportLibs" -name '*.dylib' -maxdepth 1 | wc -l | tr -d ' ')" = 14
+          echo "Permanent compiler restore verified; no compilation performed."

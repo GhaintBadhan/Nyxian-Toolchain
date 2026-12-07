@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 90
     env:
       BACKUP_REPOSITORY: GhaintBadhan/Nyxian-Extended
-      R3_PRIVATE_REF: de9167d2bb9f07cdc21e73b1e0acae724d0c729cd322b4aedecf1df1ed347977
+      R3_PRIVATE_REF: 41cd0ac54038a8ac14bc03a8ac4f88e0116f51581cabc5035dc79dd43701edee
     steps:
       - name: Verify runner and fetch pinned private build instructions
         shell: bash
@@ -32,7 +32,7 @@ jobs:
           test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
           mkdir "$RUNNER_TEMP/private-v78-r3"
           gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$BACKUP_REPOSITORY/contents/Toolchain/Scripts/build-frameworks.sh?ref=de9167d2bb9f07cdc21e73b1e0acae724d0c729cd322b4aedecf1df1ed347977" \
+            "repos/$BACKUP_REPOSITORY/contents/Toolchain/Scripts/build-frameworks.sh?ref=41cd0ac54038a8ac14bc03a8ac4f88e0116f51581cabc5035dc79dd43701edee" \
             > "$RUNNER_TEMP/private-v78-r3/build.sh" 2> "$RUNNER_TEMP/private-v78-r3/fetch-instructions.log"
           bash -n "$RUNNER_TEMP/private-v78-r3/build.sh" 2>> "$RUNNER_TEMP/private-v78-r3/fetch-instructions.log"
           echo "Pinned private build instructions retrieved."
@@ -53,11 +53,11 @@ jobs:
       - name: Restore verified modular compiler
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.LLVM_TOOLCHAIN_READ_TOKEN || secrets.NYXIAN_BACKUP_TOKEN }}
+          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
         run: |
           set -euo pipefail
           if ! bash "$RUNNER_TEMP/private-v78-r3/build.sh" restore > "$RUNNER_TEMP/private-v78-r3/restore.log" 2>&1; then
-            echo "::error::Compiler restoration failed. Check private diagnostics and cross-repository Actions read permission."
+            echo "::error::Compiler restoration failed. Check private release access and diagnostics."
             exit 1
           fi
           echo "Modular compiler restored and verified."
