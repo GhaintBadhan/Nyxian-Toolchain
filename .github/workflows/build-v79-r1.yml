@@ -1,0 +1,132 @@
+name: SH-V7.9 R1 - Build and verify native candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nyxian-compiler-frameworks
+  cancel-in-progress: false
+jobs:
+  candidate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      BACKUP_REPOSITORY: GhaintBadhan/Nyxian-Extended
+      R3_PRIVATE_REF: 41cd0ac54038a8ac14bc03a8ac4f88e0116f51581cabc5035dc79dd43701edee
+      V79_PATCH_REF: 640e543508a4c699950e3b0dd16c32c86bcf0f6ff6ad5b21a79f7b0d191ab5a3
+    steps:
+      - name: Retrieve pinned private build recipes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
+          test "$(uname -m)" = arm64
+          test "$(xcodebuild -version)" = "$(printf 'Xcode 27.1\nBuild version 27A9275')"
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.1
+          mkdir "$RUNNER_TEMP/v79-private"
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$BACKUP_REPOSITORY/contents/Toolchain/Scripts/build-frameworks.sh?ref=$R3_PRIVATE_REF" > "$RUNNER_TEMP/v79-private/build.sh" 2> "$RUNNER_TEMP/v79-private/fetch.log"
+          for name in build-v79-candidate audit-v79-services; do
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$BACKUP_REPOSITORY/contents/Toolchain/Scripts/$name.py?ref=$V79_PATCH_REF" > "$RUNNER_TEMP/v79-private/$name.py" 2>> "$RUNNER_TEMP/v79-private/fetch.log"
+          done
+          bash -n "$RUNNER_TEMP/v79-private/build.sh" >> "$RUNNER_TEMP/v79-private/fetch.log" 2>&1
+          python3 -m py_compile "$RUNNER_TEMP/v79-private/"*.py >> "$RUNNER_TEMP/v79-private/fetch.log" 2>&1
+          echo "Pinned recipes retrieved and syntax checked."
+      - name: Restore exact R3 framework producer and compiler
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          for stage in source restore stage; do
+            if ! bash "$RUNNER_TEMP/v79-private/build.sh" "$stage" > "$RUNNER_TEMP/v79-private/$stage.log" 2>&1; then
+              echo "::error::R3 producer preparation failed ($stage). See private diagnostics."
+              exit 1
+            fi
+          done
+          echo "Exact R3 producer and compiler restored."
+      - name: Verify full native baseline and apply R1 reliability changes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! python3 "$RUNNER_TEMP/v79-private/build-v79-candidate.py" prepare > "$RUNNER_TEMP/v79-private/prepare.log" 2>&1; then
+            echo "::error::Native source or patch verification failed. See private diagnostics."
+            exit 1
+          fi
+          echo "R1 reliability candidate staged."
+      - name: Audit SourceKit clangd and SwiftPM consumer readiness
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.LLVM_TOOLCHAIN_READ_TOKEN || secrets.NYXIAN_BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! python3 "$RUNNER_TEMP/v79-private/audit-v79-services.py" > "$RUNNER_TEMP/v79-private/service-audit.log" 2>&1; then
+            echo "::error::Optional service asset or readiness audit failed. See private diagnostics."
+            exit 1
+          fi
+          echo "Optional service readiness audited; no runtime activation."
+      - name: Rebuild compiler frameworks only and verify selected ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          for stage in build validate; do
+            if ! bash "$RUNNER_TEMP/v79-private/build.sh" "$stage" > "$RUNNER_TEMP/v79-private/$stage.log" 2>&1; then
+              echo "::error::Framework $stage failed. See private diagnostics."
+              exit 1
+            fi
+          done
+          echo "Compiler frameworks built and ABI verified."
+      - name: Assemble and hash-check complete R1 native source ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! python3 "$RUNNER_TEMP/v79-private/build-v79-candidate.py" package > "$RUNNER_TEMP/v79-private/package.log" 2>&1; then
+            echo "::error::Full candidate assembly failed. See private diagnostics."
+            exit 1
+          fi
+          touch "$RUNNER_TEMP/v79-candidate-complete"
+          echo "Native R1 source ZIP verified; device execution pending."
+      - name: Preserve candidate and diagnostics in private draft only
+        if: always() && !cancelled()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
+          dir="$RUNNER_TEMP/v79-release"
+          mkdir "$dir"
+          for f in "$RUNNER_TEMP/v79-private/"*.log "$RUNNER_TEMP/framework-build.log" "$RUNNER_TEMP/framework-output/"*.txt "$RUNNER_TEMP/SHV790-R1-Service-Readiness.json"; do
+            if [[ -s "$f" ]]; then cp "$f" "$dir/"; fi
+          done
+          status=diagnostics-only
+          if [[ -f "$RUNNER_TEMP/v79-candidate-complete" ]]; then
+            test -s "$RUNNER_TEMP/SHV790-Nyxian-DirectSource-R1.zip"
+            test -s "$RUNNER_TEMP/SHV790-R1-Integration-Report.json"
+            cp "$RUNNER_TEMP/SHV790-Nyxian-DirectSource-R1.zip" "$RUNNER_TEMP/SHV790-R1-Integration-Report.json" "$dir/"
+            status=unsigned-native-candidate
+          fi
+          cd "$dir"
+          printf 'run_id=%s\nworkflow_commit=%s\nprivate_patch_commit=%s\nstatus=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$V79_PATCH_REF" "$status" > result.txt
+          shasum -a 256 ./* > "$RUNNER_TEMP/v79-SHA256SUMS"
+          mv "$RUNNER_TEMP/v79-SHA256SUMS" SHA256SUMS
+          shasum -a 256 -c SHA256SUMS >/dev/null
+          tag="shv79-r1-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh release create "$tag" --repo "$BACKUP_REPOSITORY" --draft --target "$V79_PATCH_REF" --title "SH-V7.9 R1 $tag" --notes "Private candidate or diagnostics. Device acceptance pending; optional services not activated." ./* > "$RUNNER_TEMP/v79-release.log" 2>&1
+          rid="$(gh api --paginate "repos/$BACKUP_REPOSITORY/releases" | jq -r --arg tag "$tag" '.[] | select(.draft == true and .tag_name == $tag) | .id')"
+          [[ "$rid" =~ ^[0-9]+$ ]]
+          gh api "repos/$BACKUP_REPOSITORY/releases/$rid/assets?per_page=100" > "$RUNNER_TEMP/v79-remote.json"
+          for f in ./*; do
+            hash="$(shasum -a 256 "$f" | cut -d' ' -f1)"
+            size="$(stat -f %z "$f")"
+            jq -e --arg n "$(basename "$f")" --arg d "sha256:$hash" --argjson s "$size" 'any(.[]; .name == $n and .state == "uploaded" and .digest == $d and .size == $s)' "$RUNNER_TEMP/v79-remote.json" >/dev/null
+          done
+          printf 'Private draft: **%s** (%s); all asset hashes verified. Device test required.\n' "$tag" "$status" >> "$GITHUB_STEP_SUMMARY"
