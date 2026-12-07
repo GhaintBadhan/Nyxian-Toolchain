@@ -1,0 +1,68 @@
+name: Promote private V7.9 R1 source
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: promote-private-v79-source
+  cancel-in-progress: false
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PRIVATE_REPO: GhaintBadhan/Nyxian-Extended
+      PRIVATE_REF: 7f9300b890302c0189d8351bfe78f66f916ba2f84a79533fac8bbbfb794f57fd
+      GH_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - name: Verify and promote exact R1 source inside the private repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$PRIVATE_REPO" --jq .private 2>/dev/null)" = true
+          dir="$(mktemp -d "$RUNNER_TEMP/private-v79-promotion.XXXXXXXX")"
+          trap 'rm -rf "$dir" "$RUNNER_TEMP/SHV790-R1-Integration-Report.json" "$RUNNER_TEMP/SHV790-Nyxian-DirectSource-R1.zip"' EXIT
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          export dir auth
+          # Keep all private source, archive bytes, paths, and detailed output out of public logs.
+          if ! bash -euo pipefail -c '
+            set -euo pipefail
+            cd "$dir"
+            git init --object-format=sha256 --initial-branch=main .
+            git remote add origin "$GITHUB_SERVER_URL/$PRIVATE_REPO.git"
+            git config --local "http.$GITHUB_SERVER_URL/.extraheader" "AUTHORIZATION: basic $auth"
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+            test "$(git rev-parse refs/remotes/origin/main)" = "$PRIVATE_REF"
+            git checkout -B main refs/remotes/origin/main
+            test "$(git rev-parse HEAD)" = "$PRIVATE_REF"
+          ' > "$dir/../private-v79-checkout.log" 2>&1; then
+            rm -f "$dir/../private-v79-checkout.log"
+            echo "::error::Private checkout or pinned main verification failed."
+            exit 1
+          fi
+          rm -f "$dir/../private-v79-checkout.log"
+          if ! bash -euo pipefail -c '
+            set -euo pipefail
+            cd "$dir"
+            python3 -c "import ast; from pathlib import Path; ast.parse(Path(\"Toolchain/Scripts/promote-v79-r1.py\").read_text())"
+            GITHUB_REPOSITORY="$PRIVATE_REPO" GITHUB_REF=refs/heads/main python3 Toolchain/Scripts/promote-v79-r1.py
+            target_tree="$(python3 -c "import json; print(json.load(open(\"source-manifest.json\"))[\"source_tree_git_sha256\"])")"
+            test "$(git rev-parse "$(git write-tree):Nyxian")" = "$target_tree"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Promote exact device-accepted SH-V7.9 R1 native source"
+            test "$(git rev-parse HEAD:Nyxian)" = "$target_tree"
+            git push origin HEAD:refs/heads/main
+            test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$(git rev-parse HEAD)"
+          ' > "$dir/../private-v79-promote.log" 2>&1; then
+            rm -f "$dir/../private-v79-promote.log"
+            echo "::error::Private promotion failed its source integrity or push gate; verify private main before retrying."
+            exit 1
+          fi
+          rm -f "$dir/../private-v79-promote.log"
+          echo "Verified R1 source promoted to private main. No compilation performed."
+          printf 'Exact R1 source tree verified and promoted to private main. No private files uploaded to this public repository or its workflow artifacts.\n' >> "$GITHUB_STEP_SUMMARY"
