@@ -61,17 +61,54 @@ jobs:
             exit 1
           fi
           echo "R1 reliability candidate staged."
-      - name: Audit SourceKit clangd and SwiftPM consumer readiness
+      - name: Audit optional services independently of the disabled-service reliability candidate
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.LLVM_TOOLCHAIN_READ_TOKEN || secrets.NYXIAN_BACKUP_TOKEN }}
+          LLVM_READ: ${{ secrets.LLVM_TOOLCHAIN_READ_TOKEN }}
+          PRIVATE_TOKEN: ${{ secrets.NYXIAN_BACKUP_TOKEN }}
         run: |
           set -euo pipefail
-          if ! python3 "$RUNNER_TEMP/v79-private/audit-v79-services.py" > "$RUNNER_TEMP/v79-private/service-audit.log" 2>&1; then
-            echo "::error::Optional service asset or readiness audit failed. See private diagnostics."
-            exit 1
+          umask 077
+          log="$RUNNER_TEMP/v79-private/service-audit.log"
+          report="$RUNNER_TEMP/SHV790-R1-Service-Readiness.json"
+          # Recover previous exact diagnostics privately for subsequent review.
+          if GH_TOKEN="$PRIVATE_TOKEN" gh api -H 'Accept: application/octet-stream' "repos/$BACKUP_REPOSITORY/releases/assets/844126470" > "$RUNNER_TEMP/v79-private/previous-service-audit.log" 2>/dev/null; then
+            if ! printf '%s  %s\n' e79227ba871fc3fbacded382f2e58e5bb47f3b2d3c471b7b0f814d448594941e "$RUNNER_TEMP/v79-private/previous-service-audit.log" | shasum -a 256 -c >/dev/null 2>&1; then
+              rm -f "$RUNNER_TEMP/v79-private/previous-service-audit.log"
+            fi
+          else
+            rm -f "$RUNNER_TEMP/v79-private/previous-service-audit.log"
           fi
-          echo "Optional service readiness audited; no runtime activation."
+          status=blocked
+          : > "$log"
+          for token in "$LLVM_READ" "$PRIVATE_TOKEN"; do
+            [[ -n "$token" ]] || continue
+            if GH_TOKEN="$token" python3 "$RUNNER_TEMP/v79-private/audit-v79-services.py" >> "$log" 2>&1; then
+              status=audited
+              break
+            fi
+          done
+          if [[ "$status" == audited ]]; then
+            test -s "$report"
+            echo "Optional service readiness audited; runtime activation remains disabled."
+          else
+            # Explicit failure record, not a pass: services are absent from the R1 build.
+            python3 - "$report" <<'PY'
+          import json, sys
+          from pathlib import Path
+          Path(sys.argv[1]).write_text(json.dumps({
+              "status":"blocked; optional service audit did not pass",
+              "activation":"disabled",
+              "sourcekit":"not integrated",
+              "clangd":"not integrated",
+              "swiftpm":"not integrated",
+              "diagnostics":"service-audit.log and previous-service-audit.log when available",
+              "reliability_candidate":"independent of optional services"
+          }, indent=2)+"\n")
+          PY
+            echo "::warning::Optional service audit remains blocked. R1 reliability build continues with all optional services disabled. Private audit diagnostics retained."
+          fi
+          printf 'Optional service audit: **%s**. Activation disabled.\n' "$status" >> "$GITHUB_STEP_SUMMARY"
       - name: Rebuild compiler frameworks only and verify selected ABI
         shell: bash
         run: |
