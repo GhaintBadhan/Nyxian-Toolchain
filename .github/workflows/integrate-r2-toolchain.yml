@@ -1,19 +1,19 @@
-name: V7.8 R3 - Private LTO framework repair
+name: Build Nyxian compiler frameworks
 on:
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: v78-r3-lto-framework
+  group: nyxian-compiler-frameworks
   cancel-in-progress: false
 jobs:
   frameworks:
-    if: github.ref == 'refs/heads/v78-r3-lto-framework'
+    if: github.ref == 'refs/heads/main'
     runs-on: xcode-27
     timeout-minutes: 90
     env:
       BACKUP_REPOSITORY: GhaintBadhan/Nyxian-Extended
-      R3_PRIVATE_REF: 379024a883eb0cd851d15076936cbed777ead87f2cf73308523af4812974125e
+      R3_PRIVATE_REF: de9167d2bb9f07cdc21e73b1e0acae724d0c729cd322b4aedecf1df1ed347977
     steps:
       - name: Verify runner and fetch pinned private build instructions
         shell: bash
@@ -32,7 +32,7 @@ jobs:
           test "$(gh api "repos/$BACKUP_REPOSITORY" --jq .private)" = true
           mkdir "$RUNNER_TEMP/private-v78-r3"
           gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$BACKUP_REPOSITORY/contents/Toolchain/Scripts/build-v78-r3-frameworks.sh?ref=379024a883eb0cd851d15076936cbed777ead87f2cf73308523af4812974125e" \
+            "repos/$BACKUP_REPOSITORY/contents/Toolchain/Scripts/build-frameworks.sh?ref=de9167d2bb9f07cdc21e73b1e0acae724d0c729cd322b4aedecf1df1ed347977" \
             > "$RUNNER_TEMP/private-v78-r3/build.sh" 2> "$RUNNER_TEMP/private-v78-r3/fetch-instructions.log"
           bash -n "$RUNNER_TEMP/private-v78-r3/build.sh" 2>> "$RUNNER_TEMP/private-v78-r3/fetch-instructions.log"
           echo "Pinned private build instructions retrieved."

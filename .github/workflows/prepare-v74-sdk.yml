@@ -1,4 +1,4 @@
-name: V7.4 - Prepare iOS 27.2 SDK candidate
+name: Prepare iOS SDK (27.2)
 on:
   workflow_dispatch:
 permissions:
